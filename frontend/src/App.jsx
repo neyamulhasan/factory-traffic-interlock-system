@@ -7,6 +7,8 @@ const API_BASE = import.meta.env.VITE_API_BASE ?? (
   import.meta.env.DEV ? 'http://127.0.0.1:8000' : ''
 )
 const API_DOCS_URL = `${API_BASE}/docs`
+const SHOW_DEMO_NOTICE = import.meta.env.PROD
+  || new URLSearchParams(window.location.search).has('show-demo-notice')
 const DIRECTIONS = ['NORTH', 'EAST', 'SOUTH', 'WEST']
 const VEHICLE_TYPES = ['EMERGENCY', 'TRUCK', 'FORKLIFT', 'EMPLOYEE_VEHICLE']
 const MODES = ['AUTOMATIC', 'MANUAL', 'EMERGENCY', 'DEGRADED']
@@ -231,6 +233,13 @@ function App() {
           </div>
         </div>
       </header>
+
+      {SHOW_DEMO_NOTICE && (
+        <aside className="demo-notice" role="note">
+          <strong>Demo hosting notice:</strong> This Render Free service sleeps after 15 minutes
+          without traffic. SQLite changes are temporary and may be lost when it spins down or restarts.
+        </aside>
+      )}
 
       <section className="toolbar">
         <label>

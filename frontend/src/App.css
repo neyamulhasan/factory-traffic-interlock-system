@@ -13,6 +13,7 @@ h2 { margin: 0; font: 700 16px Manrope, sans-serif; letter-spacing: -.02em; }
 .connection-state { display: flex; align-items: center; gap: 8px; color: #6c7b8f; font-size: 12px; }
 .connection-dot { width: 8px; height: 8px; border-radius: 50%; background: #17a777; box-shadow: 0 0 0 3px #e1f4ec; }
 .connection-dot.offline { background: #df5960; box-shadow: 0 0 0 3px #fbe8e9; }
+.demo-notice { margin-bottom: 16px; border: 1px solid #f0dfb8; border-radius: 8px; padding: 10px 13px; color: #71531f; background: #fff9ec; font-size: 11px; line-height: 1.5; }
 
 .toolbar { display: flex; align-items: end; justify-content: space-between; gap: 18px; margin-bottom: 20px; padding: 15px 18px; border: 1px solid #e4e9f0; border-radius: 12px; background: #fff; }
 label { display: flex; flex-direction: column; gap: 7px; color: #59697f; font-size: 11px; font-weight: 600; }
