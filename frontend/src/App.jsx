@@ -33,16 +33,16 @@ function readSequences() {
   }
 }
 
-function signalClass(color) {
-  return `signal signal-${(color || 'RED').toLowerCase()}`
+function signalClass(color, state) {
+  return `signal signal-${(color || 'RED').toLowerCase()} signal-${state}`
 }
 
 function SignalRow({ label, desired, actual, actualConfirmed }) {
   return (
     <div className="signal-row">
       <span>{label}</span>
-      <span className={signalClass(desired)} title={`Desired ${desired || 'RED'}`} />
-      <span className={signalClass(actual)} title={`Actual ${actual || 'RED'}`} />
+      <span className={signalClass(desired, 'desired')} title={`Desired ${desired || 'RED'}`} />
+      <span className={signalClass(actual, 'actual')} title={`Actual ${actual || 'RED'}`} />
       <small>
         {!actualConfirmed ? 'Unconfirmed' : actual === desired ? 'Synced' : 'Awaiting ACK'}
       </small>
@@ -215,7 +215,6 @@ function App() {
   return (
     <main className="app-shell">
       <header className="topbar">
-        <div className="brand-mark">FT</div>
         <div>
           <p className="eyebrow">CSI SMART TECH · INDUSTRIAL IOT</p>
           <h1>Factory Traffic Interlock</h1>
@@ -496,7 +495,7 @@ function App() {
           </div>
         </section>
       </div>
-      <footer>Assessment prototype · Controller actions are simulated · Not for use with real traffic hardware</footer>
+      <footer>CSI Smart Tech Assessment Demo · Simulated controller</footer>
     </main>
   )
 }

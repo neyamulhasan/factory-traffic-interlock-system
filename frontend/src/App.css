@@ -2,7 +2,6 @@
 
 .app-shell { max-width: 1500px; margin: 0 auto; padding: 28px 34px 18px; }
 .topbar { display: flex; align-items: center; gap: 14px; padding: 4px 0 24px; }
-.brand-mark { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; color: #fff; background: #116c63; font: 800 17px Manrope, sans-serif; letter-spacing: -.06em; }
 .eyebrow { margin: 0 0 5px; color: #6b7b90; font: 500 10px 'DM Mono', monospace; letter-spacing: .12em; }
 h1, h2, p { margin-top: 0; }
 h1 { margin: 0; font: 800 21px Manrope, sans-serif; letter-spacing: -.035em; }
@@ -59,6 +58,7 @@ input:focus, select:focus { border-color: #5da79c; box-shadow: 0 0 0 3px #e7f4f1
 .signal-red { border-color: #de7273; background: #e45b5d; box-shadow: 0 0 7px #e45b5d65; }
 .signal-yellow { border-color: #d6a53c; background: #f2c550; box-shadow: 0 0 7px #f2c55070; }
 .signal-green { border-color: #37a679; background: #43b98a; box-shadow: 0 0 7px #43b98a70; }
+.signal-desired { background: #fff; box-shadow: none; }
 .signal-row small { color: #8a96a5; font-size: 8px; white-space: nowrap; }
 .signal-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 13px; margin-top: 13px; color: #718095; font-size: 10px; }
 .signal-legend span { display: inline-flex; align-items: center; gap: 5px; }
@@ -129,7 +129,6 @@ footer { padding: 15px 2px 0; color: #8c98a7; text-align: center; font-size: 9px
   .app-shell { padding: 13px; }
   .topbar { gap: 10px; padding-bottom: 15px; }
   h1 { font-size: 16px; }
-  .brand-mark { width: 38px; height: 38px; }
   .connection-state { font-size: 0; }
   .connection-dot { width: 9px; height: 9px; }
   .toolbar { align-items: start; flex-direction: column; }
