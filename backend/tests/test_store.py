@@ -581,6 +581,74 @@ def test_fail_safe_retries_stop_after_three_and_log_once(
         store.close()
 
 
+def test_exhausted_fail_safe_can_be_retried_and_acknowledged_safely(tmp_path) -> None:
+    store = make_store(tmp_path)
+    start = datetime.fromisoformat("2026-12-06T10:00:00+00:00")
+    try:
+        store.start_transition(
+            "junction-a",
+            Phase.NORTH_SOUTH,
+            OperatingMode.AUTOMATIC,
+            start.isoformat(),
+            (start + timedelta(seconds=10)).isoformat(),
+        )
+        store.fail_expired_commands(
+            (start + timedelta(seconds=11)).isoformat(),
+            (start + timedelta(seconds=21)).isoformat(),
+        )
+
+        for seconds in (22, 33, 44, 55):
+            junction = store.get_junction("junction-a")
+            store.acknowledge_controller(
+                "junction-a",
+                "NACK",
+                (start + timedelta(seconds=seconds)).isoformat(),
+                (start + timedelta(seconds=seconds + 10)).isoformat(),
+                expected_command_id=junction["pending_command_id"],
+            )
+
+        exhausted = store.get_junction("junction-a")
+        assert exhausted["pending_command_id"] is None
+        assert exhausted["actual_signals_confirmed"] is False
+        assert exhausted["fail_safe_retry_count"] == 3
+
+        recovery = store.request_fail_safe_recovery(
+            "junction-a",
+            (start + timedelta(seconds=56)).isoformat(),
+            (start + timedelta(seconds=66)).isoformat(),
+        )
+        assert recovery["mode"] == OperatingMode.DEGRADED
+        assert recovery["controller_status"] == "PENDING"
+        assert recovery["pending_command_id"] is not None
+        assert recovery["actual_signals_confirmed"] is False
+        assert set(recovery["desired_signals"].values()) == {"RED"}
+        assert recovery["fail_safe_retry_count"] == 3
+
+        acknowledged = store.acknowledge_controller(
+            "junction-a",
+            "ACK",
+            (start + timedelta(seconds=57)).isoformat(),
+            (start + timedelta(seconds=67)).isoformat(),
+            expected_command_id=recovery["pending_command_id"],
+        )
+        assert acknowledged["mode"] == OperatingMode.DEGRADED
+        assert acknowledged["controller_status"] == "ONLINE"
+        assert acknowledged["actual_signals_confirmed"] is True
+        assert set(acknowledged["actual_signals"].values()) == {"RED"}
+        assert acknowledged["fail_safe_retry_count"] == 0
+        assert acknowledged["fail_safe_exhausted_logged"] is False
+
+        automatic = store.set_mode(
+            "junction-a",
+            OperatingMode.AUTOMATIC,
+            (start + timedelta(seconds=58)).isoformat(),
+            allow_recovery=True,
+        )
+        assert automatic["mode"] == OperatingMode.AUTOMATIC
+    finally:
+        store.close()
+
+
 def test_recovery_marks_interrupted_transition_degraded(tmp_path) -> None:
     store = make_store(tmp_path)
     store.start_transition(

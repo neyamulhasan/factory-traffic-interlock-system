@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -73,6 +75,148 @@ def test_telemetry_junction_commands_and_controller_api(tmp_path, monkeypatch) -
         history = client.get("/api/junctions/junction-a/history?event_type=VEHICLE_ARRIVED")
         assert history.status_code == 200
         assert history.json()[0]["event_id"] == "truck-arrival-1"
+
+
+def test_exhausted_fail_safe_recovery_requires_all_red_ack(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TRAFFIC_DB_PATH", str(tmp_path / "recovery.sqlite3"))
+    from backend.app.main import app
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/junctions",
+            json={"junction_id": "recovery-junction", "name": "Recovery Junction"},
+        )
+        assert created.status_code == 201
+        assert (
+            client.post("/api/junctions/recovery-junction/recovery").status_code == 409
+        )
+        initial = client.post(
+            "/api/junctions/recovery-junction/commands",
+            json={"command_type": "MANUAL_GREEN_REQUEST", "direction": "NORTH"},
+        )
+        assert initial.status_code == 200
+        response = client.post(
+            "/api/controller/ack",
+            json={
+                "junction_id": "recovery-junction",
+                "command_id": initial.json()["junction"]["pending_command_id"],
+                "response": "NACK",
+            },
+        )
+        assert response.status_code == 200
+        assert client.post("/api/junctions/recovery-junction/recovery").status_code == 409
+
+        for _ in range(4):
+            response = client.post(
+                "/api/controller/ack",
+                json={
+                    "junction_id": "recovery-junction",
+                    "command_id": response.json()["junction"]["pending_command_id"],
+                    "response": "NACK",
+                },
+            )
+            assert response.status_code == 200
+
+        exhausted = response.json()["junction"]
+        assert exhausted["mode"] == "DEGRADED"
+        assert exhausted["controller_status"] == "NACK"
+        assert exhausted["pending_command_id"] is None
+        assert exhausted["actual_signals_confirmed"] is False
+        assert exhausted["fail_safe_retry_count"] == 3
+
+        recovery = client.post("/api/junctions/recovery-junction/recovery")
+        assert recovery.status_code == 200
+        recovery_junction = recovery.json()["junction"]
+        assert recovery_junction["mode"] == "DEGRADED"
+        assert recovery_junction["controller_status"] == "PENDING"
+        assert recovery_junction["actual_signals_confirmed"] is False
+        assert set(recovery_junction["desired_signals"].values()) == {"RED"}
+        assert (
+            client.post(
+                "/api/junctions/recovery-junction/commands",
+                json={"command_type": "RETURN_TO_AUTOMATIC"},
+            ).status_code
+            == 409
+        )
+
+        acknowledged = client.post(
+            "/api/controller/ack",
+            json={
+                "junction_id": "recovery-junction",
+                "command_id": recovery_junction["pending_command_id"],
+                "response": "ACK",
+            },
+        )
+        assert acknowledged.status_code == 200
+        recovered = acknowledged.json()["junction"]
+        assert recovered["mode"] == "DEGRADED"
+        assert recovered["controller_status"] == "ONLINE"
+        assert recovered["actual_signals_confirmed"] is True
+        assert set(recovered["actual_signals"].values()) == {"RED"}
+        assert recovered["fail_safe_retry_count"] == 0
+
+        automatic = client.post(
+            "/api/junctions/recovery-junction/commands",
+            json={"command_type": "RETURN_TO_AUTOMATIC"},
+        )
+        assert automatic.status_code == 200
+        assert automatic.json()["junction"]["mode"] == "AUTOMATIC"
+        events = client.get(
+            "/api/junctions/recovery-junction/history"
+            "?event_type=FAIL_SAFE_RECOVERY_REQUESTED"
+        )
+        assert events.status_code == 200
+        assert len(events.json()) == 1
+
+
+def test_concurrent_telemetry_events_preserve_all_queue_updates(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("TRAFFIC_DB_PATH", str(tmp_path / "concurrent-telemetry.sqlite3"))
+    from backend.app.main import app
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/junctions",
+            json={"junction_id": "parallel-junction", "name": "Parallel Junction"},
+        )
+        assert created.status_code == 201
+
+        payloads = [
+            {
+                "event_id": f"parallel-event-{index}",
+                "junction_id": "parallel-junction",
+                "vehicle_id": f"parallel-vehicle-{index}",
+                "vehicle_type": "TRUCK",
+                "event_type": "VEHICLE_ARRIVED",
+                "direction": ("NORTH", "EAST", "SOUTH", "WEST", "NORTH")[index],
+                "sequence_no": 1,
+                "timestamp": "2026-12-06T10:00:00Z",
+            }
+            for index in range(5)
+        ]
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            responses = list(
+                executor.map(
+                    lambda payload: client.post("/api/telemetry/events", json=payload),
+                    payloads,
+                )
+            )
+
+        assert [response.status_code for response in responses] == [200] * 5
+        assert [response.json()["disposition"] for response in responses] == [
+            "ACCEPTED"
+        ] * 5
+        state = client.get("/api/junctions/parallel-junction").json()
+        queued_vehicles = sum(
+            sum(by_type.values()) for by_type in state["queues"].values()
+        )
+        assert queued_vehicles == 5
+        history = client.get(
+            "/api/junctions/parallel-junction/history"
+            "?event_type=VEHICLE_ARRIVED"
+        )
+        assert len(history.json()) == 5
 
 
 def test_emergency_preempts_manual_and_blocks_operator_override(tmp_path, monkeypatch) -> None:

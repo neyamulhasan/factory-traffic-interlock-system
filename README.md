@@ -109,14 +109,18 @@ attempt. When retries are exhausted, the junction remains DEGRADED, stops issuin
 records one exhaustion event. Its actual signal values are marked unconfirmed after a timeout,
 NACK, OFFLINE response, or interrupted startup transition. After the controller acknowledges the
 all-red fail-safe command and reports ONLINE, an operator can use RETURN_TO_AUTOMATIC to leave
-DEGRADED mode.
+DEGRADED mode. If retries are exhausted with no pending command, the operator can explicitly
+request a new all-red recovery command. This keeps the junction DEGRADED and its actual signals
+unconfirmed until ACK; after that ACK confirms all-red and ONLINE, the operator can return to
+automatic mode. The recovery request is recorded in the audit history.
 
-Manual overrides expire five minutes after the request. A manual request while a controller
-command is pending is rejected; one during an active clearance timer is queued. An emergency
-arrival supersedes a pending command, or replaces a lower-priority queued target during clearance.
-DEGRADED mode blocks manual transitions until controller recovery. RETURN_TO_AUTOMATIC is
-arbitrated with the junction state inside the store transaction; if it has a target during
-clearance, it is queued under the same priority rules.
+Manual overrides expire five minutes after the request. The console disables manual direction
+and return-to-automatic controls while a command or clearance timer is active. The API rejects
+manual requests while a command is pending and queues requests received during an active
+clearance timer. An emergency arrival supersedes a pending command, or replaces a lower-priority
+queued target during clearance. DEGRADED mode blocks manual transitions until controller
+recovery. RETURN_TO_AUTOMATIC is arbitrated with the junction state inside the store transaction;
+if it has a target during clearance, it is queued under the same priority rules.
 
 ## Crash Recovery Protocol
 
@@ -152,15 +156,16 @@ Implemented:
   sequence checks, directional queues, and filterable audit history.
 - Persisted desired/actual signal states and ACK-driven yellow/all-red/green transitions.
 - Emergency-over-manual arbitration, five-minute manual expiry, controller timeout/NACK/OFFLINE
-  fail-safe handling, and startup recovery to DEGRADED/all-red.
+  fail-safe handling, startup recovery to DEGRADED/all-red, and an explicit all-red recovery
+  command after retry exhaustion.
 - React console with polling, queues/signals, telemetry and operator controls, junction creation,
   controller simulator actions, filters, signal-confirmation display, and concurrent stress test.
 - Domain, persistence, transition, recovery, and API tests.
 
 Remaining:
 
-- Verify stress behavior in a real browser and expand multi-client/process concurrency testing.
-- Add an importable Postman/API collection and deployment/live-demo setup.
+- Add repeatable browser E2E coverage and expand multi-client/process concurrency testing.
+- Add an importable Postman/API collection.
 - Replace the simulated controller adapter with a real integration only in a safe, authorized
   environment.
 

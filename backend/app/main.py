@@ -410,6 +410,30 @@ async def submit_command(junction_id: str, payload: OperatorCommand) -> dict:
     }
 
 
+@app.post("/api/junctions/{junction_id}/recovery")
+def request_fail_safe_recovery(junction_id: str) -> dict:
+    _get_junction(junction_id)
+    now = utc_now()
+    try:
+        updated = store.request_fail_safe_recovery(
+            junction_id,
+            now.isoformat(),
+            (now + timedelta(seconds=10)).isoformat(),
+        )
+    except StoreError as exc:
+        status = 404 if "was not found" in str(exc) else 409
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+    return {
+        "junction": updated,
+        "accepted": True,
+        "note": (
+            "The junction remains DEGRADED until the all-red command is acknowledged; "
+            "then return it to automatic mode."
+        ),
+    }
+
+
 async def _delayed_ack(junction_id: str, command_id: str, delay_ms: int) -> None:
     await asyncio.sleep(delay_ms / 1000)
     try:

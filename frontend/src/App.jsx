@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import './App.css'
 import { resolveInitialJunctionId } from './junctionSelection.js'
-import { canRecoverFromDegraded } from './recoveryEligibility.js'
+import {
+  canRecoverFromDegraded,
+  canRequestAllRedRecovery,
+  canRequestManualGreen,
+  canReturnToAutomatic,
+} from './recoveryEligibility.js'
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? (
   import.meta.env.DEV ? 'http://127.0.0.1:8000' : ''
@@ -214,6 +219,7 @@ function App() {
 
   const queues = junction?.queues || {}
   const degradedRecoveryAvailable = canRecoverFromDegraded(junction)
+  const allRedRecoveryAvailable = canRequestAllRedRecovery(junction)
 
   return (
     <main className="app-shell">
@@ -394,7 +400,7 @@ function App() {
               <button
                 className="button-secondary"
                 key={approach}
-                disabled={busy || junction?.mode === 'EMERGENCY' || junction?.mode === 'DEGRADED'}
+                disabled={busy || !canRequestManualGreen(junction)}
                 onClick={() => submit(
                   () => sendCommand('MANUAL_GREEN_REQUEST', approach),
                   `Manual ${approach} request submitted.`,
@@ -405,11 +411,7 @@ function App() {
             ))}
             <button
               className="button-secondary"
-              disabled={
-                busy ||
-                junction?.mode === 'EMERGENCY' ||
-                (junction?.mode === 'DEGRADED' && !degradedRecoveryAvailable)
-              }
+              disabled={busy || !canReturnToAutomatic(junction)}
               onClick={() => submit(
                 () => sendCommand('RETURN_TO_AUTOMATIC'),
                 'Returning to automatic scheduling.',
@@ -418,9 +420,34 @@ function App() {
               Return to auto
             </button>
           </div>
-          {junction?.mode === 'DEGRADED' && !degradedRecoveryAvailable && (
+          {allRedRecoveryAvailable && (
+            <>
+              <p className="control-caption" role="status">
+                Controller state is unconfirmed. Request an all-red command and acknowledge it
+                before returning to automatic mode.
+              </p>
+              <div className="button-row">
+                <button
+                  className="button-danger"
+                  disabled={busy}
+                  onClick={() => submit(
+                    () => request(
+                      `/api/junctions/${encodeURIComponent(junctionId)}/recovery`,
+                      { method: 'POST' },
+                    ),
+                    'All-red recovery command submitted. Acknowledge it before returning to automatic mode.',
+                  )}
+                >
+                  Request all-red recovery
+                </button>
+              </div>
+            </>
+          )}
+          {junction?.mode === 'DEGRADED' &&
+            !degradedRecoveryAvailable &&
+            !allRedRecoveryAvailable && (
             <p className="control-caption" role="status">
-              Recovery requires an online controller, confirmed all-red signals, and no active command or timer.
+              Acknowledge the pending all-red command and wait for any active clearance timer before recovery.
             </p>
           )}
 
@@ -475,6 +502,7 @@ function App() {
                 <option>MANUAL_GREEN_REQUEST</option>
                 <option>RETURN_TO_AUTOMATIC</option>
                 <option>CONTROLLER_COMMAND_ISSUED</option>
+                <option>FAIL_SAFE_RECOVERY_REQUESTED</option>
                 <option>TRANSITION_RECOVERY_REQUIRED</option>
               </select>
             </label>

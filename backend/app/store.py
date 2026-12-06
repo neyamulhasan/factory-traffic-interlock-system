@@ -681,6 +681,82 @@ class Store:
                 (junction_id,),
             )
 
+    def request_fail_safe_recovery(
+        self,
+        junction_id: str,
+        now: str,
+        deadline: str,
+    ) -> dict[str, Any]:
+        with self._lock:
+            connection = self._connection
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM junctions WHERE junction_id = ?",
+                    (junction_id,),
+                ).fetchone()
+                if row is None:
+                    raise StoreError(f"Junction '{junction_id}' was not found")
+                if row["mode"] != OperatingMode.DEGRADED.value:
+                    raise StoreError("All-red recovery is only available in DEGRADED mode")
+                if row["pending_command_id"] or row["transition_due_at"]:
+                    raise StoreError("A controller command or signal transition is already active")
+                actual_signals = json.loads(row["actual_signals"])
+                if (
+                    row["controller_status"] == "ONLINE"
+                    and row["actual_signals_confirmed"]
+                    and all(color == SignalColor.RED.value for color in actual_signals.values())
+                ):
+                    raise StoreError(
+                        "Fail-safe all-red is already confirmed; return to automatic mode"
+                    )
+
+                command_id = self._issue_command(
+                    connection,
+                    junction_id=junction_id,
+                    signals=signals_for(None, SignalColor.RED),
+                    stage=TransitionStage.ALL_RED,
+                    target_phase=None,
+                    mode=OperatingMode.DEGRADED,
+                    now=now,
+                    deadline=deadline,
+                    manual_expires_at=None,
+                )
+                connection.execute(
+                    """
+                    UPDATE junctions SET actual_signals_confirmed = 0
+                    WHERE junction_id = ?
+                    """,
+                    (junction_id,),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO audit_events(
+                        event_id, junction_id, event_type, occurred_at,
+                        mode, disposition, details
+                    ) VALUES (?, ?, 'FAIL_SAFE_RECOVERY_REQUESTED', ?,
+                              'DEGRADED', 'ACCEPTED', ?)
+                    """,
+                    (
+                        f"fail-safe-recovery-{uuid.uuid4().hex}",
+                        junction_id,
+                        now,
+                        json.dumps(
+                            {
+                                "command_id": command_id,
+                                "previous_controller_status": row["controller_status"],
+                                "retry_count": row["fail_safe_retry_count"],
+                            }
+                        ),
+                    ),
+                )
+                connection.execute("COMMIT")
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        return self.get_junction(junction_id)
+
     def start_transition(
         self,
         junction_id: str,
