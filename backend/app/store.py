@@ -555,6 +555,11 @@ class Store:
                 ).fetchone()
                 if row is None:
                     raise StoreError(f"Junction '{junction_id}' was not found")
+                if (
+                    row["mode"] == OperatingMode.EMERGENCY.value
+                    and mode != OperatingMode.EMERGENCY
+                ):
+                    raise StoreError("Cannot override EMERGENCY mode")
                 was_degraded = row["mode"] == OperatingMode.DEGRADED.value
                 if was_degraded and not allow_recovery:
                     raise StoreError("Cannot start a transition while junction is DEGRADED")
@@ -567,6 +572,22 @@ class Store:
                     )
                 ):
                     raise StoreError("Fail-safe all-red state must be acknowledged before recovery")
+                if row["transition_due_at"] and not row["pending_command_id"]:
+                    if mode != OperatingMode.EMERGENCY:
+                        raise StoreError(
+                            "Cannot change target during an active clearance interval"
+                        )
+                    connection.execute(
+                        """
+                        UPDATE junctions
+                        SET mode = ?, target_phase = ?, manual_expires_at = NULL,
+                            updated_at = ?
+                        WHERE junction_id = ?
+                        """,
+                        (mode.value, target_phase.value, now, junction_id),
+                    )
+                    connection.execute("COMMIT")
+                    return self.get_junction(junction_id)
                 if row["pending_command_id"]:
                     if not supersede_pending:
                         raise StoreError("A controller command is already pending")
@@ -656,7 +677,8 @@ class Store:
                     )
                 connection.execute("COMMIT")
             except Exception:
-                connection.execute("ROLLBACK")
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
         return self.get_junction(junction_id)
 

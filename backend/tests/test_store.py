@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import pytest
+
 from backend.app.domain import (
     Direction,
     OperatingMode,
@@ -9,7 +11,7 @@ from backend.app.domain import (
     VehicleType,
     signals_for,
 )
-from backend.app.store import Store
+from backend.app.store import Store, StoreError
 
 
 def make_store(tmp_path):
@@ -241,6 +243,28 @@ def test_phase_switch_acknowledges_yellow_then_all_red_before_green(tmp_path) ->
             expected_command_id=switch["pending_command_id"],
         )
         assert yellow_ack["transition_due_at"] == "2026-12-06T10:00:08+00:00"
+        with pytest.raises(StoreError, match="clearance interval"):
+            store.start_transition(
+                "junction-a",
+                Phase.EAST_WEST,
+                OperatingMode.MANUAL,
+                "2026-12-06T10:00:04+00:00",
+                "2026-12-06T10:00:14+00:00",
+            )
+
+        emergency = store.start_transition(
+            "junction-a",
+            Phase.EAST_WEST,
+            OperatingMode.EMERGENCY,
+            "2026-12-06T10:00:04+00:00",
+            "2026-12-06T10:00:14+00:00",
+            supersede_pending=True,
+        )
+        assert emergency["mode"] == OperatingMode.EMERGENCY
+        assert emergency["transition_stage"] == "YELLOW"
+        assert emergency["transition_due_at"] == "2026-12-06T10:00:08+00:00"
+        assert emergency["pending_command_id"] is None
+
         assert store.advance_due_transitions(
             "2026-12-06T10:00:07+00:00", "2026-12-06T10:00:17+00:00"
         ) == []
@@ -265,6 +289,26 @@ def test_phase_switch_acknowledges_yellow_then_all_red_before_green(tmp_path) ->
         target = store.get_junction("junction-a")
         assert target["desired_signals"]["EAST"] == "GREEN"
         assert target["desired_signals"]["NORTH"] == "RED"
+    finally:
+        store.close()
+
+
+def test_manual_transition_cannot_override_emergency_mode(tmp_path) -> None:
+    store = make_store(tmp_path)
+    now = "2026-12-06T10:00:00+00:00"
+    try:
+        store.set_mode("junction-a", OperatingMode.EMERGENCY, now)
+
+        with pytest.raises(StoreError, match="EMERGENCY mode"):
+            store.start_transition(
+                "junction-a",
+                Phase.EAST_WEST,
+                OperatingMode.MANUAL,
+                now,
+                "2026-12-06T10:00:10+00:00",
+            )
+
+        assert store.get_junction("junction-a")["mode"] == OperatingMode.EMERGENCY
     finally:
         store.close()
 
