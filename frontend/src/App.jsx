@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import './App.css'
 import { resolveInitialJunctionId } from './junctionSelection.js'
+import { canRecoverFromDegraded } from './recoveryEligibility.js'
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
 const DIRECTIONS = ['NORTH', 'EAST', 'SOUTH', 'WEST']
@@ -207,6 +208,7 @@ function App() {
   }
 
   const queues = junction?.queues || {}
+  const degradedRecoveryAvailable = canRecoverFromDegraded(junction)
 
   return (
     <main className="app-shell">
@@ -386,7 +388,11 @@ function App() {
             ))}
             <button
               className="button-secondary"
-              disabled={busy || junction?.mode === 'EMERGENCY' || junction?.mode === 'DEGRADED'}
+              disabled={
+                busy ||
+                junction?.mode === 'EMERGENCY' ||
+                (junction?.mode === 'DEGRADED' && !degradedRecoveryAvailable)
+              }
               onClick={() => submit(
                 () => sendCommand('RETURN_TO_AUTOMATIC'),
                 'Returning to automatic scheduling.',
@@ -395,6 +401,11 @@ function App() {
               Return to auto
             </button>
           </div>
+          {junction?.mode === 'DEGRADED' && !degradedRecoveryAvailable && (
+            <p className="control-caption" role="status">
+              Recovery requires an online controller, confirmed all-red signals, and no active command or timer.
+            </p>
+          )}
 
           <div className="control-divider" />
           <div className="controller-heading">
