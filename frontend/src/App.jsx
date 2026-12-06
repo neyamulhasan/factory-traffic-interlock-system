@@ -6,6 +6,7 @@ import { canRecoverFromDegraded } from './recoveryEligibility.js'
 const API_BASE = import.meta.env.VITE_API_BASE ?? (
   import.meta.env.DEV ? 'http://127.0.0.1:8000' : ''
 )
+const API_DOCS_URL = `${API_BASE}/docs`
 const DIRECTIONS = ['NORTH', 'EAST', 'SOUTH', 'WEST']
 const VEHICLE_TYPES = ['EMERGENCY', 'TRUCK', 'FORKLIFT', 'EMPLOYEE_VEHICLE']
 const MODES = ['AUTOMATIC', 'MANUAL', 'EMERGENCY', 'DEGRADED']
@@ -219,9 +220,15 @@ function App() {
           <p className="eyebrow">CSI SMART TECH · INDUSTRIAL IOT</p>
           <h1>Factory Traffic Interlock</h1>
         </div>
-        <div className="connection-state">
-          <span className={`connection-dot ${error ? 'offline' : ''}`} />
-          {error ? 'Connection issue' : 'Live · 1.5s polling'}
+        <div className="topbar-actions">
+          <a className="api-docs-link" href={API_DOCS_URL} target="_blank" rel="noreferrer">
+            API Docs
+            <span className="api-docs-arrow" aria-hidden="true">↗</span>
+          </a>
+          <div className="connection-state">
+            <span className={`connection-dot ${error ? 'offline' : ''}`} />
+            {error ? 'Connection issue' : 'Live · 1.5s polling'}
+          </div>
         </div>
       </header>
 
@@ -495,7 +502,7 @@ function App() {
           </div>
         </section>
       </div>
-      <footer>CSI Smart Tech Assessment Demo · Simulated controller</footer>
+      <footer>Simulation only · No physical controller connected</footer>
     </main>
   )
 }

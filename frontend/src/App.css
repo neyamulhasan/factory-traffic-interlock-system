@@ -6,7 +6,11 @@
 h1, h2, p { margin-top: 0; }
 h1 { margin: 0; font: 800 21px Manrope, sans-serif; letter-spacing: -.035em; }
 h2 { margin: 0; font: 700 16px Manrope, sans-serif; letter-spacing: -.02em; }
-.connection-state { display: flex; align-items: center; gap: 8px; margin-left: auto; color: #6c7b8f; font-size: 12px; }
+.topbar-actions { display: flex; align-items: center; gap: 16px; margin-left: auto; }
+.api-docs-link { color: #116c63; font-size: 11px; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
+.api-docs-link:hover { color: #0a554e; }
+.api-docs-arrow { margin-left: 3px; }
+.connection-state { display: flex; align-items: center; gap: 8px; color: #6c7b8f; font-size: 12px; }
 .connection-dot { width: 8px; height: 8px; border-radius: 50%; background: #17a777; box-shadow: 0 0 0 3px #e1f4ec; }
 .connection-dot.offline { background: #df5960; box-shadow: 0 0 0 3px #fbe8e9; }
 
@@ -50,9 +54,11 @@ input:focus, select:focus { border-color: #5da79c; box-shadow: 0 0 0 3px #e7f4f1
 .approach-card { position: absolute; z-index: 2; width: 168px; }
 .approach-north { top: 29px; left: 50%; transform: translateX(-50%); }
 .approach-south { bottom: 29px; left: 50%; transform: translateX(-50%); }
-.approach-east { top: 50%; right: 20px; transform: translateY(-50%); }
-.approach-west { top: 50%; left: 20px; transform: translateY(-50%); }
+.approach-east { top: 50%; right: 52px; transform: translateY(-50%); }
+.approach-west { top: 50%; left: 52px; transform: translateY(-50%); }
+.approach-card.approach-east, .approach-card.approach-west { width: 84px; }
 .signal-row { display: grid; grid-template-columns: 1fr 14px 14px auto; align-items: center; gap: 7px; min-height: 39px; border: 1px solid #e2e8ee; border-radius: 7px; padding: 0 8px; background: #fff; box-shadow: 0 3px 9px #223a4c10; }
+.approach-east .signal-row, .approach-west .signal-row { grid-template-columns: 1fr; grid-auto-rows: max-content; align-content: center; justify-items: center; gap: 4px; min-height: 84px; padding: 7px 5px; }
 .signal-row > span:first-child { color: #45566b; font: 500 9px 'DM Mono', monospace; }
 .signal { display: inline-block; width: 10px; height: 10px; border: 1px solid #dce1e5; border-radius: 50%; }
 .signal-red { border-color: #de7273; background: #e45b5d; box-shadow: 0 0 7px #e45b5d65; }
@@ -129,6 +135,8 @@ footer { padding: 15px 2px 0; color: #8c98a7; text-align: center; font-size: 9px
   .app-shell { padding: 13px; }
   .topbar { gap: 10px; padding-bottom: 15px; }
   h1 { font-size: 16px; }
+  .topbar-actions { gap: 10px; }
+  .api-docs-link { font-size: 10px; }
   .connection-state { font-size: 0; }
   .connection-dot { width: 9px; height: 9px; }
   .toolbar { align-items: start; flex-direction: column; }
@@ -137,8 +145,9 @@ footer { padding: 15px 2px 0; color: #8c98a7; text-align: center; font-size: 9px
   .intersection-panel, .queue-panel, .controls-panel, .junction-panel, .history-panel { padding: 13px; }
   .intersection { height: 300px; }
   .approach-card { width: 147px; }
-  .approach-east { right: 6px; }
-  .approach-west { left: 6px; }
+  .approach-card.approach-east, .approach-card.approach-west { width: 70px; }
+  .approach-east { right: 38px; }
+  .approach-west { left: 38px; }
   .signal-row { grid-template-columns: 1fr 12px 12px auto; gap: 5px; padding: 0 5px; }
   .signal-row small { font-size: 7px; }
   .form-grid { grid-template-columns: 1fr 1fr; }
