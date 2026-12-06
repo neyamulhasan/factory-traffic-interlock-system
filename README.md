@@ -43,6 +43,30 @@ npm run lint
 npm run build
 ```
 
+## Free Hosted Demo
+
+The repository includes a Render Blueprint and Dockerfile for deploying the API and
+operator console together at one public URL:
+
+1. Push the project to GitHub.
+2. Sign in to Render, choose **New → Blueprint**, and select this repository.
+3. Keep the `factory-traffic-interlock` service on the **Free** plan and deploy it.
+4. Open the service URL to use the dashboard. The API health check is at `/health`, and
+   interactive API documentation is at `/docs`.
+
+To demonstrate a transition, select a direction and vehicle type, click **Vehicle arrived**,
+then click **ACK** when a controller command appears. Allow the displayed clearance timer to
+finish and acknowledge each following command; compare desired and actual signals in Signal
+Overview.
+
+The dashboard uses the API on the same origin when built for production. The interlock
+controller is simulated; this deployment does not connect to factory hardware. Render's
+free web service sleeps after 15 minutes without requests, and its temporary filesystem
+means SQLite data resets after a sleep, restart, or redeploy. This is suitable for an
+assessment demo, not durable production storage. Allow about a minute for the first
+request after the service has slept. A pending controller command times out after 10 seconds,
+so acknowledge it promptly during the demo.
+
 ## Architecture & Concurrency Strategy
 
 - `backend/app/domain.py` contains framework-independent safety rules, phase scoring, and

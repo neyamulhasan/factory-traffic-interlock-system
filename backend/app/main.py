@@ -11,6 +11,7 @@ from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .domain import (
@@ -481,3 +482,15 @@ def junction_history(
         )
     except StoreError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+if os.environ.get("SERVE_FRONTEND") == "true":
+    frontend_dist = Path(
+        os.environ.get(
+            "FRONTEND_DIST_DIR",
+            Path(__file__).resolve().parents[2] / "frontend" / "dist",
+        )
+    )
+    if not frontend_dist.is_dir():
+        raise RuntimeError(f"Frontend build directory does not exist: {frontend_dist}")
+    app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")

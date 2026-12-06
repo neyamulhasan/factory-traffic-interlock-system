@@ -3,7 +3,9 @@ import './App.css'
 import { resolveInitialJunctionId } from './junctionSelection.js'
 import { canRecoverFromDegraded } from './recoveryEligibility.js'
 
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
+const API_BASE = import.meta.env.VITE_API_BASE ?? (
+  import.meta.env.DEV ? 'http://127.0.0.1:8000' : ''
+)
 const DIRECTIONS = ['NORTH', 'EAST', 'SOUTH', 'WEST']
 const VEHICLE_TYPES = ['EMERGENCY', 'TRUCK', 'FORKLIFT', 'EMPLOYEE_VEHICLE']
 const MODES = ['AUTOMATIC', 'MANUAL', 'EMERGENCY', 'DEGRADED']
