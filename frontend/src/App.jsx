@@ -141,6 +141,48 @@ function App() {
     }
   }
 
+  async function submitTelemetry(
+    type,
+    successMessage,
+    kind = vehicleType,
+    id = vehicleId,
+    approach = direction,
+  ) {
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const result = await sendTelemetry(type, kind, id, approach)
+      if (result?.disposition && result.disposition !== 'ACCEPTED') {
+        setError(`Event audited as ${result.disposition}: queue unchanged.`)
+      } else {
+        setNotice(successMessage)
+      }
+      await refresh()
+      return result
+    } catch (requestError) {
+      setError(requestError.message)
+      return null
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function triggerEmergency() {
+    const emergencyId = `emergency-${crypto.randomUUID().slice(0, 6)}`
+    const result = await submitTelemetry(
+      'VEHICLE_ARRIVED',
+      `Emergency arrival submitted (${emergencyId}).`,
+      'EMERGENCY',
+      emergencyId,
+      direction,
+    )
+    if (result?.disposition === 'ACCEPTED') {
+      setVehicleId(emergencyId)
+      setVehicleType('EMERGENCY')
+    }
+  }
+
   function sendTelemetry(type, kind = vehicleType, id = vehicleId, approach = direction) {
     const sequenceNo = nextSequence(id)
     return request('/api/telemetry/events', {
@@ -374,18 +416,15 @@ function App() {
             </label>
           </div>
           <div className="button-row">
-            <button disabled={busy} onClick={() => submit(() => sendTelemetry('VEHICLE_ARRIVED'), 'Arrival event submitted.')}>
+            <button disabled={busy} onClick={() => submitTelemetry('VEHICLE_ARRIVED', 'Arrival event submitted.')}>
               Vehicle arrived
             </button>
-            <button className="button-secondary" disabled={busy} onClick={() => submit(() => sendTelemetry('VEHICLE_CLEARED'), 'Clear event submitted.')}>
+            <button className="button-secondary" disabled={busy} onClick={() => submitTelemetry('VEHICLE_CLEARED', 'Clear event submitted.')}>
               Vehicle cleared
             </button>
           </div>
           <div className="button-row">
-            <button className="button-danger" disabled={busy} onClick={() => submit(
-              () => sendTelemetry('VEHICLE_ARRIVED', 'EMERGENCY', vehicleId, direction),
-              'Emergency arrival submitted.',
-            )}>
+            <button className="button-danger" disabled={busy} onClick={triggerEmergency}>
               Trigger emergency
             </button>
             <button className="button-stress" disabled={busy} onClick={runStressTest}>
@@ -501,8 +540,13 @@ function App() {
                 <option>VEHICLE_CLEARED</option>
                 <option>MANUAL_GREEN_REQUEST</option>
                 <option>RETURN_TO_AUTOMATIC</option>
+                <option>MANUAL_OVERRIDE_EXPIRED</option>
+                <option>EMERGENCY_MODE_CLEARED</option>
+                <option>EMERGENCY_PREEMPTION_BLOCKED</option>
                 <option>CONTROLLER_COMMAND_ISSUED</option>
+                <option>CONTROLLER_RESPONSE</option>
                 <option>FAIL_SAFE_RECOVERY_REQUESTED</option>
+                <option>FAIL_SAFE_RETRIES_EXHAUSTED</option>
                 <option>TRANSITION_RECOVERY_REQUIRED</option>
               </select>
             </label>

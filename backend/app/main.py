@@ -96,6 +96,20 @@ def _schedule_if_needed(junction_id: str) -> dict | None:
         return None
 
 
+def _clear_emergency_if_idle(junction_id: str, now: str) -> dict:
+    updated, emergency_cleared = store.clear_emergency_if_idle(junction_id, now)
+    if emergency_cleared:
+        store.add_audit_action(
+            event_id=f"emergency-cleared-{uuid.uuid4().hex}",
+            junction_id=junction_id,
+            event_type="EMERGENCY_MODE_CLEARED",
+            mode=OperatingMode.AUTOMATIC,
+            occurred_at=now,
+            details={},
+        )
+    return updated
+
+
 async def _maintenance_loop() -> None:
     while True:
         now = utc_now()
@@ -119,6 +133,8 @@ async def _maintenance_loop() -> None:
                     details={"policy": "automatic mode resumes after five minutes"},
                 )
             for junction in store.list_junctions():
+                if junction["mode"] == OperatingMode.EMERGENCY.value:
+                    _clear_emergency_if_idle(junction["junction_id"], now.isoformat())
                 _schedule_if_needed(junction["junction_id"])
         except Exception:
             logger.exception("Interlock maintenance iteration failed")
@@ -318,19 +334,7 @@ def ingest_telemetry(payload: TelemetryEvent) -> dict:
             else:
                 logger.exception("Could not preempt junction for emergency telemetry")
     else:
-        updated, emergency_cleared = store.clear_emergency_if_idle(
-            payload.junction_id,
-            utc_now().isoformat(),
-        )
-        if emergency_cleared:
-            store.add_audit_action(
-                event_id=f"emergency-cleared-{uuid.uuid4().hex}",
-                junction_id=payload.junction_id,
-                event_type="EMERGENCY_MODE_CLEARED",
-                mode=OperatingMode.AUTOMATIC,
-                occurred_at=utc_now().isoformat(),
-                details={},
-            )
+        updated = _clear_emergency_if_idle(payload.junction_id, utc_now().isoformat())
     result["junction"] = updated
     _schedule_if_needed(payload.junction_id)
     return result
@@ -381,6 +385,14 @@ async def submit_command(junction_id: str, payload: OperatorCommand) -> dict:
                     payload.command_type == "RETURN_TO_AUTOMATIC"
                 ),
             )
+            if (
+                payload.command_type == "RETURN_TO_AUTOMATIC"
+                and updated["mode"] != OperatingMode.AUTOMATIC.value
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot return to automatic while a higher-priority transition is queued",
+                )
         else:
             updated = store.set_mode(
                 junction_id,
@@ -392,8 +404,9 @@ async def submit_command(junction_id: str, payload: OperatorCommand) -> dict:
             event_id=f"command-{uuid.uuid4().hex}",
             junction_id=junction_id,
             event_type=payload.command_type,
-            mode=mode,
+            mode=OperatingMode(updated["mode"]),
             occurred_at=utc_now().isoformat(),
+            direction=payload.direction,
             details={
                 "direction": payload.direction.value if payload.direction else None,
                 "recovery": payload.command_type == "RETURN_TO_AUTOMATIC",
@@ -458,6 +471,16 @@ async def controller_response(payload: ControllerResponse) -> dict:
                 detail="delay_ms is required for DELAYED_ACK",
             )
         junction = _get_junction(payload.junction_id)
+        if not junction["pending_command_id"]:
+            raise HTTPException(
+                status_code=409,
+                detail="There is no pending controller command to acknowledge",
+            )
+        if junction["pending_command_id"] != payload.command_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Controller command ID does not match the pending command",
+            )
         asyncio.create_task(
             _delayed_ack(payload.junction_id, payload.command_id, payload.delay_ms)
         )

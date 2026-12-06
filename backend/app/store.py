@@ -324,6 +324,7 @@ class Store:
                     is_arrival = event_type == "VEHICLE_ARRIVED"
                     same_queue = (
                         vehicle is not None
+                        and bool(vehicle["queued"])
                         and vehicle["direction"] == direction.value
                         and vehicle["vehicle_type"] == vehicle_type.value
                     )
@@ -895,14 +896,24 @@ class Store:
                     )
                 )
                 if already_target_green:
+                    desired = self._signal_json(
+                        signals_for(target_phase, SignalColor.GREEN)
+                    )
                     connection.execute(
                         """
                         UPDATE junctions
-                        SET mode = ?, target_phase = ?, manual_expires_at = ?,
+                        SET desired_signals = ?, transition_stage = ?,
+                            controller_status = CASE
+                                WHEN controller_status = 'PENDING' AND actual_signals_confirmed = 1
+                                THEN 'ONLINE' ELSE controller_status END,
+                            queued_target = NULL, queued_mode = NULL,
+                            mode = ?, target_phase = ?, manual_expires_at = ?,
                             updated_at = ?
                         WHERE junction_id = ?
                         """,
                         (
+                            desired,
+                            TransitionStage.GREEN.value,
                             mode.value,
                             target_phase.value,
                             manual_expires_at,
@@ -1380,8 +1391,15 @@ class Store:
                             "Fail-safe all-red state must be acknowledged before recovery"
                         )
                 connection.execute(
-                    "UPDATE junctions SET mode = ?, updated_at = ? WHERE junction_id = ?",
-                    (mode.value, now, junction_id),
+                    """
+                    UPDATE junctions
+                    SET mode = ?,
+                        manual_expires_at = CASE
+                            WHEN ? = 'AUTOMATIC' THEN NULL ELSE manual_expires_at END,
+                        updated_at = ?
+                    WHERE junction_id = ?
+                    """,
+                    (mode.value, mode.value, now, junction_id),
                 )
                 connection.execute("COMMIT")
             except Exception:
@@ -1444,19 +1462,21 @@ class Store:
         mode: OperatingMode,
         occurred_at: str,
         details: dict[str, Any],
+        direction: Direction | None = None,
     ) -> None:
         with self._lock:
             self._connection.execute(
                 """
                 INSERT INTO audit_events (
-                    event_id, junction_id, event_type, occurred_at, mode,
-                    disposition, details
-                ) VALUES (?, ?, ?, ?, ?, 'ACCEPTED', ?)
+                    event_id, junction_id, event_type, direction, occurred_at,
+                    mode, disposition, details
+                ) VALUES (?, ?, ?, ?, ?, ?, 'ACCEPTED', ?)
                 """,
                 (
                     event_id,
                     junction_id,
                     event_type,
+                    direction.value if direction else None,
                     occurred_at,
                     mode.value,
                     json.dumps(details),

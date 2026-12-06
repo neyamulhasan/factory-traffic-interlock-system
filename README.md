@@ -150,7 +150,7 @@ physical hardware state.
 
 ## Implementation Status & Next Steps
 
-Implemented:
+Implemented (~5.5 hours of active engineering across a ~3.5-hour power-outage gap):
 
 - Dynamic junction creation, REST telemetry ingestion, strict request validation, idempotency,
   sequence checks, directional queues, and filterable audit history.
@@ -162,6 +162,12 @@ Implemented:
   controller simulator actions, filters, signal-confirmation display, and concurrent stress test.
 - Domain, persistence, transition, recovery, and API tests.
 
+Partially implemented / trade-offs:
+
+- Controller simulation is handled via `POST /api/controller/ack` and SQLite command state rather
+  than a standalone PLC adapter module.
+- Interactive OpenAPI/Swagger documentation is served at `/docs` (no separate static Postman JSON).
+
 Remaining:
 
 - Add repeatable browser E2E coverage and expand multi-client/process concurrency testing.
@@ -171,6 +177,6 @@ Remaining:
 
 ## AI / Tool Usage
 
-AI assistance was used to scaffold and implement the domain, API, persistence, tests, and
-operator console. The implementation and all assessment claims should be independently reviewed
-and validated before submission.
+AI coding assistants (OpenAI Codex and Google Antigravity / Gemini) were used to help scaffold,
+implement, review, and verify the domain rules, FastAPI endpoints, SQLite persistence, automated
+tests, and React operator console.

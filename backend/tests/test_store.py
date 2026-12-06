@@ -692,3 +692,112 @@ def test_recovery_marks_interrupted_transition_degraded(tmp_path) -> None:
         assert len(history) == 1
     finally:
         reopened.close()
+
+
+def test_repeated_clear_of_same_vehicle_does_not_decrement_other_vehicle_queue(tmp_path) -> None:
+    store = make_store(tmp_path)
+    try:
+        ingest(store, "arr-1", 1, TelemetryType.VEHICLE_ARRIVED, "forklift-1")
+        ingest(store, "arr-2", 1, TelemetryType.VEHICLE_ARRIVED, "forklift-2")
+        first_clear = ingest(store, "clr-1", 2, TelemetryType.VEHICLE_CLEARED, "forklift-1")
+        second_clear = ingest(store, "clr-2", 3, TelemetryType.VEHICLE_CLEARED, "forklift-1")
+
+        assert first_clear["disposition"] == "ACCEPTED"
+        assert second_clear["disposition"] == "CLEAR_WITHOUT_ARRIVAL"
+        assert second_clear["junction"]["queues"]["NORTH"]["FORKLIFT"] == 1
+    finally:
+        store.close()
+
+
+def test_same_phase_emergency_superseding_yellow_resets_desired_signals(tmp_path) -> None:
+    store = make_store(tmp_path)
+    try:
+        j = store.start_transition(
+            "junction-a",
+            Phase.NORTH_SOUTH,
+            OperatingMode.AUTOMATIC,
+            "2026-12-06T10:00:00+00:00",
+            "2026-12-06T10:00:10+00:00",
+        )
+        store.acknowledge_controller(
+            "junction-a",
+            "ACK",
+            "2026-12-06T10:00:00+00:00",
+            "2026-12-06T10:00:10+00:00",
+            expected_command_id=j["pending_command_id"],
+        )
+        store.advance_due_transitions(
+            "2026-12-06T10:00:02+00:00",
+            "2026-12-06T10:00:12+00:00",
+        )
+        green_cmd = store.get_junction("junction-a")["pending_command_id"]
+        store.acknowledge_controller(
+            "junction-a",
+            "ACK",
+            "2026-12-06T10:00:02+00:00",
+            "2026-12-06T10:00:12+00:00",
+            expected_command_id=green_cmd,
+        )
+        store.start_transition(
+            "junction-a",
+            Phase.EAST_WEST,
+            OperatingMode.AUTOMATIC,
+            "2026-12-06T10:00:03+00:00",
+            "2026-12-06T10:00:13+00:00",
+        )
+        preempted = store.start_transition(
+            "junction-a",
+            Phase.NORTH_SOUTH,
+            OperatingMode.EMERGENCY,
+            "2026-12-06T10:00:04+00:00",
+            "2026-12-06T10:00:14+00:00",
+            supersede_pending=True,
+        )
+
+        assert preempted["mode"] == OperatingMode.EMERGENCY
+        assert preempted["pending_command_id"] is None
+        assert preempted["controller_status"] == "ONLINE"
+        assert preempted["transition_stage"] == "GREEN"
+        assert preempted["desired_signals"] == preempted["actual_signals"]
+    finally:
+        store.close()
+
+
+def test_return_to_automatic_does_not_overwrite_queued_manual_in_store(tmp_path) -> None:
+    store = make_store(tmp_path)
+    try:
+        j = store.start_transition(
+            "junction-a",
+            Phase.NORTH_SOUTH,
+            OperatingMode.AUTOMATIC,
+            "2026-12-06T10:00:00+00:00",
+            "2026-12-06T10:00:10+00:00",
+        )
+        store.acknowledge_controller(
+            "junction-a",
+            "ACK",
+            "2026-12-06T10:00:00+00:00",
+            "2026-12-06T10:00:10+00:00",
+            expected_command_id=j["pending_command_id"],
+        )
+        store.start_transition(
+            "junction-a",
+            Phase.EAST_WEST,
+            OperatingMode.MANUAL,
+            "2026-12-06T10:00:01+00:00",
+            "2026-12-06T10:00:11+00:00",
+            manual_expires_at="2026-12-06T10:05:01+00:00",
+        )
+        returned = store.start_transition(
+            "junction-a",
+            Phase.NORTH_SOUTH,
+            OperatingMode.AUTOMATIC,
+            "2026-12-06T10:00:01+00:00",
+            "2026-12-06T10:00:11+00:00",
+            allow_automatic_override=True,
+        )
+
+        assert returned["mode"] == OperatingMode.MANUAL
+        assert returned["queued_mode"] == OperatingMode.MANUAL
+    finally:
+        store.close()

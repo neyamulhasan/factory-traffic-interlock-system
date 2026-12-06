@@ -358,3 +358,162 @@ def test_cors_allows_local_vite_origins(tmp_path, monkeypatch) -> None:
 
         assert response.status_code == 200
         assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:5173"
+
+
+def test_manual_green_request_is_filterable_by_direction(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TRAFFIC_DB_PATH", str(tmp_path / "manual-history.sqlite3"))
+    from backend.app.main import app
+
+    with TestClient(app) as client:
+        client.post(
+            "/api/junctions",
+            json={"junction_id": "manual-history-j", "name": "Manual History Junction"},
+        )
+        command = client.post(
+            "/api/junctions/manual-history-j/commands",
+            json={"command_type": "MANUAL_GREEN_REQUEST", "direction": "NORTH"},
+        )
+        assert command.status_code == 200
+
+        history = client.get(
+            "/api/junctions/manual-history-j/history"
+            "?event_type=MANUAL_GREEN_REQUEST&direction=NORTH"
+        )
+        assert history.status_code == 200
+        assert len(history.json()) == 1
+        assert history.json()[0]["direction"] == "NORTH"
+
+
+def test_emergency_cleared_mid_transition_returns_to_automatic_after_completion(
+    tmp_path, monkeypatch
+) -> None:
+    import time
+
+    monkeypatch.setenv("TRAFFIC_DB_PATH", str(tmp_path / "emergency-clear.sqlite3"))
+    from backend.app.main import app
+
+    with TestClient(app) as client:
+        client.post(
+            "/api/junctions",
+            json={"junction_id": "emergency-clear-j", "name": "Emergency Clear Junction"},
+        )
+        arrived = client.post(
+            "/api/telemetry/events",
+            json={
+                "event_id": "em-arr-1",
+                "junction_id": "emergency-clear-j",
+                "vehicle_id": "amb-1",
+                "vehicle_type": "EMERGENCY",
+                "event_type": "VEHICLE_ARRIVED",
+                "direction": "NORTH",
+                "sequence_no": 1,
+                "timestamp": "2026-12-06T10:00:00Z",
+            },
+        )
+        assert arrived.json()["junction"]["mode"] == "EMERGENCY"
+
+        cleared = client.post(
+            "/api/telemetry/events",
+            json={
+                "event_id": "em-clr-1",
+                "junction_id": "emergency-clear-j",
+                "vehicle_id": "amb-1",
+                "vehicle_type": "EMERGENCY",
+                "event_type": "VEHICLE_CLEARED",
+                "direction": "NORTH",
+                "sequence_no": 2,
+                "timestamp": "2026-12-06T10:00:01Z",
+            },
+        )
+        cmd1 = cleared.json()["junction"]["pending_command_id"]
+        client.post(
+            "/api/controller/ack",
+            json={"junction_id": "emergency-clear-j", "command_id": cmd1, "response": "ACK"},
+        )
+        time.sleep(2.3)
+        green_pending = client.get("/api/junctions/emergency-clear-j").json()
+        client.post(
+            "/api/controller/ack",
+            json={
+                "junction_id": "emergency-clear-j",
+                "command_id": green_pending["pending_command_id"],
+                "response": "ACK",
+            },
+        )
+        time.sleep(0.3)
+        final_state = client.get("/api/junctions/emergency-clear-j").json()
+        assert final_state["mode"] == "AUTOMATIC"
+
+
+def test_delayed_ack_rejects_mismatched_or_missing_pending_command(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("TRAFFIC_DB_PATH", str(tmp_path / "delayed-ack-check.sqlite3"))
+    from backend.app.main import app
+
+    with TestClient(app) as client:
+        client.post(
+            "/api/junctions",
+            json={"junction_id": "delayed-ack-j", "name": "Delayed Ack Junction"},
+        )
+        no_pending = client.post(
+            "/api/controller/ack",
+            json={
+                "junction_id": "delayed-ack-j",
+                "command_id": "nonexistent",
+                "response": "DELAYED_ACK",
+                "delay_ms": 500,
+            },
+        )
+        assert no_pending.status_code == 409
+
+        cmd = client.post(
+            "/api/junctions/delayed-ack-j/commands",
+            json={"command_type": "MANUAL_GREEN_REQUEST", "direction": "NORTH"},
+        )
+        assert cmd.status_code == 200
+        wrong_id = client.post(
+            "/api/controller/ack",
+            json={
+                "junction_id": "delayed-ack-j",
+                "command_id": "wrong-command-id",
+                "response": "DELAYED_ACK",
+                "delay_ms": 500,
+            },
+        )
+        assert wrong_id.status_code == 409
+
+
+def test_return_to_auto_rejects_when_manual_queued_during_clearance(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("TRAFFIC_DB_PATH", str(tmp_path / "return-auto-queued.sqlite3"))
+    from backend.app.main import app
+
+    with TestClient(app) as client:
+        client.post(
+            "/api/junctions",
+            json={"junction_id": "queued-manual-j", "name": "Queued Manual Junction"},
+        )
+        cmd = client.post(
+            "/api/junctions/queued-manual-j/commands",
+            json={"command_type": "MANUAL_GREEN_REQUEST", "direction": "NORTH"},
+        ).json()
+        client.post(
+            "/api/controller/ack",
+            json={
+                "junction_id": "queued-manual-j",
+                "command_id": cmd["junction"]["pending_command_id"],
+                "response": "ACK",
+            },
+        )
+        client.post(
+            "/api/junctions/queued-manual-j/commands",
+            json={"command_type": "MANUAL_GREEN_REQUEST", "direction": "EAST"},
+        )
+        ret = client.post(
+            "/api/junctions/queued-manual-j/commands",
+            json={"command_type": "RETURN_TO_AUTOMATIC"},
+        )
+        assert ret.status_code == 409
+        assert client.get("/api/junctions/queued-manual-j").json()["mode"] == "MANUAL"
