@@ -76,17 +76,6 @@ def phase_for_direction(direction: Direction) -> Phase:
     return Phase.EAST_WEST
 
 
-def signals_for(
-    phase: Phase | None,
-    color: SignalColor,
-) -> dict[Direction, SignalColor]:
-    signals = {direction: SignalColor.RED for direction in Direction}
-    if phase is not None and color != SignalColor.RED:
-        for direction in PHASE_DIRECTIONS[phase]:
-            signals[direction] = color
-    return signals
-
-
 def assert_no_conflicting_greens(signals: Mapping[Direction, SignalColor]) -> None:
     north_south_green = any(
         signals.get(direction) == SignalColor.GREEN
@@ -98,6 +87,28 @@ def assert_no_conflicting_greens(signals: Mapping[Direction, SignalColor]) -> No
     )
     if north_south_green and east_west_green:
         raise ValueError("NORTH/SOUTH and EAST/WEST cannot be green simultaneously")
+
+
+def assert_valid_signal_state(signals: Mapping[Direction, SignalColor]) -> None:
+    if set(signals) != set(Direction) or any(
+        not isinstance(direction, Direction) for direction in signals
+    ):
+        raise ValueError("A signal state must define every direction exactly once")
+    if any(not isinstance(color, SignalColor) for color in signals.values()):
+        raise ValueError("A signal state must use valid signal colors")
+    assert_no_conflicting_greens(signals)
+
+
+def signals_for(
+    phase: Phase | None,
+    color: SignalColor,
+) -> dict[Direction, SignalColor]:
+    signals = {direction: SignalColor.RED for direction in Direction}
+    if phase is not None and color != SignalColor.RED:
+        for direction in PHASE_DIRECTIONS[phase]:
+            signals[direction] = color
+    assert_valid_signal_state(signals)
+    return signals
 
 
 def transition_steps(current: Phase | None, target: Phase) -> tuple[TransitionStep, ...]:
