@@ -38,6 +38,7 @@ Validate the frontend:
 
 ```bash
 cd frontend
+npm test
 npm run lint
 npm run build
 ```
@@ -54,9 +55,11 @@ npm run build
 - `frontend/` contains the React/Vite operator console, which polls the API and sends intents
   rather than writing signal states.
 
-Ingestion and transition updates use SQLite `BEGIN IMMEDIATE` transactions plus a process-local
-re-entrant lock. This serializes this single-process prototype. Run with one Uvicorn worker;
-multi-process deployment needs a database-backed coordination mechanism and additional testing.
+Telemetry ingestion, transition advancement, controller responses, and operator mode changes use
+SQLite `BEGIN IMMEDIATE` transactions plus a process-local re-entrant lock. The transaction
+rechecks mode and pending-command arbitration alongside each operator write. This serializes
+state changes for this single-process prototype. Run with one Uvicorn worker; multi-process
+deployment needs a database-backed coordination mechanism and additional testing.
 
 ## Scheduling & State Machine
 
@@ -69,31 +72,46 @@ with a queue waiting at least 60 seconds receives a 200-point starvation bonus. 
 choose NORTH/SOUTH. Queue wait begins when a queue changes from empty to non-empty.
 
 Changing the active phase requires controller-confirmed steps: old green to yellow, wait 5
-seconds, all-red, wait 2 seconds, then target green. Each step is persisted as a desired state
-and only copied to actual state after ACK. A NACK, OFFLINE response, or 10-second command
-timeout enters DEGRADED and issues an all-red fail-safe command; the operator must restore
-controller communication and acknowledge the outstanding all-red command. Once the all-red
-state is acknowledged and the controller reports ONLINE, an operator can use RETURN_TO_AUTOMATIC
-to leave DEGRADED mode.
+seconds, all-red, wait 2 seconds, then target green. Each clearance timer starts after the
+controller ACKs that stage. Requests received during an active YELLOW or ALL_RED timer are
+queued without changing its deadline or issuing another command. The queued target is applied
+after the ALL_RED timer; EMERGENCY takes priority over MANUAL, which takes priority over
+AUTOMATIC. A new request at the same priority replaces the previous queued target. Actual signals
+are copied from a command only after ACK.
 
-Manual overrides expire after five minutes. A new manual request while another command is
-pending is rejected; RETURN_TO_AUTOMATIC is accepted only when a transition is settled.
-EMERGENCY overrides a manual request and supersedes its pending command, but DEGRADED mode
-blocks manual transitions until controller recovery. Automatic operation can resume only after
-the all-red fail-safe state is acknowledged and the operator requests RETURN_TO_AUTOMATIC.
+A NACK, OFFLINE response, or 10-second command timeout enters DEGRADED and issues an all-red
+fail-safe command. If that command fails, it is retried up to three times after the initial
+attempt. When retries are exhausted, the junction remains DEGRADED, stops issuing retries, and
+records one exhaustion event. Its actual signal values are marked unconfirmed after a timeout,
+NACK, OFFLINE response, or interrupted startup transition. After the controller acknowledges the
+all-red fail-safe command and reports ONLINE, an operator can use RETURN_TO_AUTOMATIC to leave
+DEGRADED mode.
+
+Manual overrides expire five minutes after the request. A manual request while a controller
+command is pending is rejected; one during an active clearance timer is queued. An emergency
+arrival supersedes a pending command, or replaces a lower-priority queued target during clearance.
+DEGRADED mode blocks manual transitions until controller recovery. RETURN_TO_AUTOMATIC is
+arbitrated with the junction state inside the store transaction; if it has a target during
+clearance, it is queued under the same priority rules.
 
 ## Crash Recovery Protocol
 
-SQLite stores current mode, desired and actual signals, transition stage/deadline, pending
-controller command, queue counts, vehicle sequence numbers, and audit events. At startup, any
-unfinished transition or unacknowledged command is considered uncertain: the junction is
-marked DEGRADED, a new all-red desired command is issued, and a recovery event is appended.
-Operation remains degraded until the controller acknowledges the fail-safe command. The
-simulator cannot independently verify physical hardware state.
+SQLite stores current mode, desired and actual signals, signal-confirmation status, transition
+stage/deadline, queued target and mode, pending controller command, fail-safe retry count, queue
+counts, vehicle sequence numbers, and audit events. At startup, any unfinished transition or
+unacknowledged command is considered uncertain: actual signals are marked unconfirmed, the
+junction is marked DEGRADED, an all-red desired command is issued or retried subject to the
+persisted retry limit, and a recovery event is appended. If retries are already exhausted, the
+junction remains DEGRADED without a pending command. The stored actual signal values remain the
+last reported values until an ACK confirms the new command; they must not be treated as verified
+hardware state. Operation remains degraded until the controller acknowledges the fail-safe
+command. Fail-safe retry counts survive restarts. The simulator cannot independently verify
+physical hardware state.
 
 ## Assumptions / Questions / Requirement Issues
 
-- Telemetry requires `direction` so a vehicle can be assigned to a phase queue.
+- Telemetry requires both `junction_id` and `direction`; clients cannot rely on an implicit
+  junction default.
 - Sequence numbers are monotonic per vehicle within each junction. Stale events are audited
   but not applied.
 - A clear event only removes the same vehicle from the direction/type queue it arrived in.
@@ -112,7 +130,7 @@ Implemented:
 - Emergency-over-manual arbitration, five-minute manual expiry, controller timeout/NACK/OFFLINE
   fail-safe handling, and startup recovery to DEGRADED/all-red.
 - React console with polling, queues/signals, telemetry and operator controls, junction creation,
-  controller simulator actions, filters, and concurrent stress test.
+  controller simulator actions, filters, signal-confirmation display, and concurrent stress test.
 - Domain, persistence, transition, recovery, and API tests.
 
 Remaining:

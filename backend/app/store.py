@@ -17,9 +17,12 @@ from .domain import (
     SignalColor,
     TransitionStage,
     VehicleType,
+    assert_no_conflicting_greens,
     phase_for_direction,
     signals_for,
 )
+
+MAX_FAIL_SAFE_RETRIES = 3
 
 
 class StoreError(Exception):
@@ -78,10 +81,15 @@ class Store:
                     actual_signals TEXT NOT NULL,
                     transition_stage TEXT NOT NULL DEFAULT 'ALL_RED',
                     target_phase TEXT,
+                    queued_target TEXT,
+                    queued_mode TEXT,
                     transition_due_at TEXT,
                     pending_command_id TEXT,
                     pending_deadline TEXT,
                     manual_expires_at TEXT,
+                    actual_signals_confirmed INTEGER NOT NULL DEFAULT 1,
+                    fail_safe_retry_count INTEGER NOT NULL DEFAULT 0,
+                    fail_safe_exhausted_logged INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS queues (
@@ -140,10 +148,21 @@ class Store:
                 """
             )
             self._ensure_column("junctions", "target_phase", "TEXT")
+            self._ensure_column("junctions", "queued_target", "TEXT")
+            self._ensure_column("junctions", "queued_mode", "TEXT")
             self._ensure_column("junctions", "transition_due_at", "TEXT")
             self._ensure_column("junctions", "pending_command_id", "TEXT")
             self._ensure_column("junctions", "pending_deadline", "TEXT")
             self._ensure_column("junctions", "manual_expires_at", "TEXT")
+            self._ensure_column(
+                "junctions", "actual_signals_confirmed", "INTEGER NOT NULL DEFAULT 1"
+            )
+            self._ensure_column(
+                "junctions", "fail_safe_retry_count", "INTEGER NOT NULL DEFAULT 0"
+            )
+            self._ensure_column(
+                "junctions", "fail_safe_exhausted_logged", "INTEGER NOT NULL DEFAULT 0"
+            )
             self._ensure_column("queues", "wait_since", "TEXT")
             self._ensure_column("vehicles", "queued", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column("vehicles", "direction", "TEXT")
@@ -161,7 +180,16 @@ class Store:
 
     @staticmethod
     def _signal_json(values: dict[Direction, SignalColor]) -> str:
+        assert_no_conflicting_greens(values)
         return json.dumps({direction.value: color.value for direction, color in values.items()})
+
+    @staticmethod
+    def _validated_signal_json(serialized: str) -> str:
+        values = {
+            Direction(direction): SignalColor(color)
+            for direction, color in json.loads(serialized).items()
+        }
+        return Store._signal_json(values)
 
     def create_junction(
         self,
@@ -230,12 +258,17 @@ class Store:
             "controller_status": row["controller_status"],
             "desired_signals": json.loads(row["desired_signals"]),
             "actual_signals": json.loads(row["actual_signals"]),
+            "actual_signals_confirmed": bool(row["actual_signals_confirmed"]),
             "transition_stage": row["transition_stage"],
             "target_phase": row["target_phase"],
+            "queued_target": row["queued_target"],
+            "queued_mode": row["queued_mode"],
             "transition_due_at": row["transition_due_at"],
             "pending_command_id": row["pending_command_id"],
             "pending_deadline": row["pending_deadline"],
             "manual_expires_at": row["manual_expires_at"],
+            "fail_safe_retry_count": row["fail_safe_retry_count"],
+            "fail_safe_exhausted_logged": bool(row["fail_safe_exhausted_logged"]),
             "updated_at": row["updated_at"],
             "queues": queues,
         }
@@ -445,24 +478,32 @@ class Store:
     ) -> dict[str, Any]:
         with self._lock:
             row = self._connection.execute(
-                "SELECT desired_signals, actual_signals, mode FROM junctions WHERE junction_id = ?",
+                """
+                SELECT desired_signals, actual_signals, actual_signals_confirmed, mode
+                FROM junctions WHERE junction_id = ?
+                """,
                 (junction_id,),
             ).fetchone()
             if row is None:
                 raise StoreError(f"Junction '{junction_id}' was not found")
-            actual = row["actual_signals"]
+            actual = self._validated_signal_json(row["actual_signals"])
+            confirmed = bool(row["actual_signals_confirmed"])
             if status == "ACK":
-                actual = row["desired_signals"]
+                actual = self._validated_signal_json(row["desired_signals"])
+                confirmed = True
+            elif status in {"NACK", "OFFLINE", "TIMEOUT"}:
+                confirmed = False
             effective_mode = mode or row["mode"]
             if status in {"NACK", "OFFLINE"}:
                 effective_mode = OperatingMode.DEGRADED.value
             self._connection.execute(
                 """
                 UPDATE junctions
-                SET controller_status = ?, actual_signals = ?, mode = ?, updated_at = ?
+                SET controller_status = ?, actual_signals = ?,
+                    actual_signals_confirmed = ?, mode = ?, updated_at = ?
                 WHERE junction_id = ?
                 """,
-                (status, actual, effective_mode, now, junction_id),
+                (status, actual, int(confirmed), effective_mode, now, junction_id),
             )
         return self.get_junction(junction_id)
 
@@ -478,6 +519,7 @@ class Store:
         now: str,
         deadline: str,
         manual_expires_at: str | None,
+        preserve_queued_target: bool = False,
     ) -> str:
         command_id = uuid.uuid4().hex
         serialized = self._signal_json(signals)
@@ -493,7 +535,10 @@ class Store:
             """
             UPDATE junctions
             SET desired_signals = ?, mode = ?, transition_stage = ?,
-                target_phase = ?, transition_due_at = NULL,
+                target_phase = ?,
+                queued_target = CASE WHEN ? THEN queued_target ELSE NULL END,
+                queued_mode = CASE WHEN ? THEN queued_mode ELSE NULL END,
+                transition_due_at = NULL,
                 pending_command_id = ?, pending_deadline = ?,
                 manual_expires_at = ?, controller_status = 'PENDING',
                 updated_at = ?
@@ -504,6 +549,8 @@ class Store:
                 mode.value,
                 stage.value,
                 target_phase.value if target_phase else None,
+                preserve_queued_target,
+                preserve_queued_target,
                 command_id,
                 deadline,
                 manual_expires_at,
@@ -534,6 +581,106 @@ class Store:
         )
         return command_id
 
+    def _issue_fail_safe_command(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        junction_id: str,
+        now: str,
+        deadline: str,
+        controller_status: str,
+    ) -> None:
+        self._issue_command(
+            connection,
+            junction_id=junction_id,
+            signals=signals_for(None, SignalColor.RED),
+            stage=TransitionStage.ALL_RED,
+            target_phase=None,
+            mode=OperatingMode.DEGRADED,
+            now=now,
+            deadline=deadline,
+            manual_expires_at=None,
+        )
+        connection.execute(
+            """
+            UPDATE junctions
+            SET mode = 'DEGRADED', controller_status = ?,
+                actual_signals_confirmed = 0,
+                fail_safe_retry_count = 0, fail_safe_exhausted_logged = 0
+            WHERE junction_id = ?
+            """,
+            (controller_status, junction_id),
+        )
+
+    def _retry_fail_safe_command(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        row: sqlite3.Row,
+        response: str,
+        now: str,
+        deadline: str,
+    ) -> None:
+        junction_id = row["junction_id"]
+        retry_count = row["fail_safe_retry_count"]
+        if retry_count < MAX_FAIL_SAFE_RETRIES:
+            self._issue_command(
+                connection,
+                junction_id=junction_id,
+                signals=signals_for(None, SignalColor.RED),
+                stage=TransitionStage.ALL_RED,
+                target_phase=None,
+                mode=OperatingMode.DEGRADED,
+                now=now,
+                deadline=deadline,
+                manual_expires_at=None,
+            )
+            connection.execute(
+                """
+                UPDATE junctions
+                SET mode = 'DEGRADED', controller_status = ?,
+                    actual_signals_confirmed = 0,
+                    fail_safe_retry_count = ?
+                WHERE junction_id = ?
+                """,
+                (response, retry_count + 1, junction_id),
+            )
+            return
+
+        connection.execute(
+            """
+            UPDATE junctions
+            SET mode = 'DEGRADED', controller_status = ?,
+                pending_command_id = NULL, pending_deadline = NULL,
+                transition_due_at = NULL, actual_signals_confirmed = 0
+            WHERE junction_id = ?
+            """,
+            (response, junction_id),
+        )
+        if not row["fail_safe_exhausted_logged"]:
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    event_id, junction_id, event_type, occurred_at, mode,
+                    disposition, details
+                ) VALUES (?, ?, 'FAIL_SAFE_RETRIES_EXHAUSTED', ?, 'DEGRADED',
+                          'EXHAUSTED', ?)
+                """,
+                (
+                    f"fail-safe-exhausted-{uuid.uuid4().hex}",
+                    junction_id,
+                    now,
+                    json.dumps({"retry_count": retry_count, "last_response": response}),
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE junctions SET fail_safe_exhausted_logged = 1
+                WHERE junction_id = ?
+                """,
+                (junction_id,),
+            )
+
     def start_transition(
         self,
         junction_id: str,
@@ -544,7 +691,9 @@ class Store:
         manual_expires_at: str | None = None,
         supersede_pending: bool = False,
         allow_recovery: bool = False,
-    ) -> dict[str, Any]:
+        allow_automatic_override: bool = False,
+        automatic_scheduler: bool = False,
+    ) -> dict[str, Any] | None:
         with self._lock:
             connection = self._connection
             connection.execute("BEGIN IMMEDIATE")
@@ -555,17 +704,32 @@ class Store:
                 ).fetchone()
                 if row is None:
                     raise StoreError(f"Junction '{junction_id}' was not found")
+                if automatic_scheduler and (
+                    row["mode"] != OperatingMode.AUTOMATIC.value
+                    or row["pending_command_id"]
+                ):
+                    connection.execute("COMMIT")
+                    return None
                 if (
                     row["mode"] == OperatingMode.EMERGENCY.value
                     and mode != OperatingMode.EMERGENCY
                 ):
                     raise StoreError("Cannot override EMERGENCY mode")
+                if (
+                    mode == OperatingMode.AUTOMATIC
+                    and row["mode"] != OperatingMode.AUTOMATIC.value
+                    and not allow_automatic_override
+                ):
+                    raise StoreError(
+                        "Automatic scheduling requires AUTOMATIC mode"
+                    )
                 was_degraded = row["mode"] == OperatingMode.DEGRADED.value
                 if was_degraded and not allow_recovery:
                     raise StoreError("Cannot start a transition while junction is DEGRADED")
                 if was_degraded and (
                     row["pending_command_id"]
                     or row["controller_status"] != "ONLINE"
+                    or not row["actual_signals_confirmed"]
                     or any(
                         color != SignalColor.RED.value
                         for color in json.loads(row["actual_signals"]).values()
@@ -573,19 +737,36 @@ class Store:
                 ):
                     raise StoreError("Fail-safe all-red state must be acknowledged before recovery")
                 if row["transition_due_at"] and not row["pending_command_id"]:
-                    if mode != OperatingMode.EMERGENCY:
-                        raise StoreError(
-                            "Cannot change target during an active clearance interval"
-                        )
-                    connection.execute(
-                        """
-                        UPDATE junctions
-                        SET mode = ?, target_phase = ?, manual_expires_at = NULL,
-                            updated_at = ?
-                        WHERE junction_id = ?
-                        """,
-                        (mode.value, target_phase.value, now, junction_id),
+                    queued_mode = (
+                        OperatingMode(row["queued_mode"])
+                        if row["queued_mode"]
+                        else None
                     )
+                    mode_priority = {
+                        OperatingMode.AUTOMATIC: 0,
+                        OperatingMode.MANUAL: 1,
+                        OperatingMode.EMERGENCY: 2,
+                    }
+                    if (
+                        queued_mode is None
+                        or mode_priority.get(mode, -1) >= mode_priority[queued_mode]
+                    ):
+                        connection.execute(
+                            """
+                            UPDATE junctions
+                            SET queued_target = ?, queued_mode = ?, mode = ?,
+                                manual_expires_at = ?, updated_at = ?
+                            WHERE junction_id = ?
+                            """,
+                            (
+                                target_phase.value,
+                                mode.value,
+                                mode.value,
+                                manual_expires_at,
+                                now,
+                                junction_id,
+                            ),
+                        )
                     connection.execute("COMMIT")
                     return self.get_junction(junction_id)
                 if row["pending_command_id"]:
@@ -701,8 +882,18 @@ class Store:
                 ).fetchall()
                 for row in rows:
                     stage = TransitionStage(row["transition_stage"])
-                    target = Phase(row["target_phase"]) if row["target_phase"] else None
-                    mode = OperatingMode(row["mode"])
+                    target = (
+                        Phase(row["queued_target"])
+                        if row["queued_target"]
+                        else Phase(row["target_phase"])
+                        if row["target_phase"]
+                        else None
+                    )
+                    mode = (
+                        OperatingMode(row["queued_mode"])
+                        if row["queued_mode"]
+                        else OperatingMode(row["mode"])
+                    )
                     if stage == TransitionStage.YELLOW:
                         next_stage = TransitionStage.ALL_RED
                         signals = signals_for(None, SignalColor.RED)
@@ -728,6 +919,7 @@ class Store:
                         now=now,
                         deadline=deadline,
                         manual_expires_at=row["manual_expires_at"],
+                        preserve_queued_target=next_stage == TransitionStage.ALL_RED,
                     )
                     advanced.append(
                         {"junction_id": row["junction_id"], "stage": next_stage.value}
@@ -769,8 +961,12 @@ class Store:
                     raise StoreError("Pending controller command is missing or already resolved")
 
                 if response == "ACK":
-                    target_signals = command["signals"]
+                    target_signals = self._validated_signal_json(command["signals"])
                     stage = TransitionStage(command["stage"])
+                    reset_fail_safe_retries = (
+                        stage == TransitionStage.ALL_RED
+                        and row["mode"] == OperatingMode.DEGRADED.value
+                    )
                     connection.execute(
                         """
                         UPDATE controller_commands
@@ -798,13 +994,28 @@ class Store:
                         """
                         UPDATE junctions
                         SET actual_signals = ?, controller_status = 'ONLINE',
+                            actual_signals_confirmed = 1,
                             pending_command_id = NULL, pending_deadline = ?,
-                            transition_due_at = ?, updated_at = ?
+                            transition_due_at = ?,
+                            fail_safe_retry_count = CASE WHEN ? THEN 0
+                                ELSE fail_safe_retry_count END,
+                            fail_safe_exhausted_logged = CASE WHEN ? THEN 0
+                                ELSE fail_safe_exhausted_logged END,
+                            updated_at = ?
                         WHERE junction_id = ?
                         """,
-                        (target_signals, pending_deadline, due_at, now, junction_id),
+                        (
+                            target_signals,
+                            pending_deadline,
+                            due_at,
+                            reset_fail_safe_retries,
+                            reset_fail_safe_retries,
+                            now,
+                            junction_id,
+                        ),
                     )
                 else:
+                    stage = TransitionStage(command["stage"])
                     connection.execute(
                         """
                         UPDATE controller_commands
@@ -816,29 +1027,30 @@ class Store:
                         connection,
                         junction_id,
                         command_id,
-                        TransitionStage(command["stage"]),
+                        stage,
                         response,
                         row["mode"],
                         now,
                     )
-                    self._issue_command(
-                        connection,
-                        junction_id=junction_id,
-                        signals=signals_for(None, SignalColor.RED),
-                        stage=TransitionStage.ALL_RED,
-                        target_phase=None,
-                        mode=OperatingMode.DEGRADED,
-                        now=now,
-                        deadline=deadline,
-                        manual_expires_at=None,
-                    )
-                    connection.execute(
-                        """
-                        UPDATE junctions SET controller_status = ?, mode = 'DEGRADED'
-                        WHERE junction_id = ?
-                        """,
-                        (response, junction_id),
-                    )
+                    if (
+                        row["mode"] == OperatingMode.DEGRADED.value
+                        and stage == TransitionStage.ALL_RED
+                    ):
+                        self._retry_fail_safe_command(
+                            connection,
+                            row=row,
+                            response=response,
+                            now=now,
+                            deadline=deadline,
+                        )
+                    else:
+                        self._issue_fail_safe_command(
+                            connection,
+                            junction_id=junction_id,
+                            now=now,
+                            deadline=deadline,
+                            controller_status=response,
+                        )
                 connection.execute("COMMIT")
             except Exception:
                 connection.execute("ROLLBACK")
@@ -881,24 +1093,26 @@ class Store:
                         row["mode"],
                         now,
                     )
-                    self._issue_command(
-                        connection,
-                        junction_id=row["junction_id"],
-                        signals=signals_for(None, SignalColor.RED),
-                        stage=TransitionStage.ALL_RED,
-                        target_phase=None,
-                        mode=OperatingMode.DEGRADED,
-                        now=now,
-                        deadline=deadline,
-                        manual_expires_at=None,
-                    )
-                    connection.execute(
-                        """
-                        UPDATE junctions SET controller_status = 'TIMEOUT',
-                            mode = 'DEGRADED' WHERE junction_id = ?
-                        """,
-                        (row["junction_id"],),
-                    )
+                    stage = TransitionStage(command["stage"])
+                    if (
+                        row["mode"] == OperatingMode.DEGRADED.value
+                        and stage == TransitionStage.ALL_RED
+                    ):
+                        self._retry_fail_safe_command(
+                            connection,
+                            row=row,
+                            response="TIMEOUT",
+                            now=now,
+                            deadline=deadline,
+                        )
+                    else:
+                        self._issue_fail_safe_command(
+                            connection,
+                            junction_id=row["junction_id"],
+                            now=now,
+                            deadline=deadline,
+                            controller_status="TIMEOUT",
+                        )
                     failed.append(row["junction_id"])
                 connection.execute("COMMIT")
             except Exception:
@@ -1006,17 +1220,22 @@ class Store:
                             """,
                             (now, row["pending_command_id"]),
                         )
-                    self._issue_command(
-                        connection,
-                        junction_id=row["junction_id"],
-                        signals=signals_for(None, SignalColor.RED),
-                        stage=TransitionStage.ALL_RED,
-                        target_phase=None,
-                        mode=OperatingMode.DEGRADED,
-                        now=now,
-                        deadline=deadline,
-                        manual_expires_at=None,
-                    )
+                    if row["mode"] == OperatingMode.DEGRADED.value:
+                        self._retry_fail_safe_command(
+                            connection,
+                            row=row,
+                            response="RECOVERY",
+                            now=now,
+                            deadline=deadline,
+                        )
+                    else:
+                        self._issue_fail_safe_command(
+                            connection,
+                            junction_id=row["junction_id"],
+                            now=now,
+                            deadline=deadline,
+                            controller_status="PENDING",
+                        )
                     connection.execute(
                         """
                         INSERT INTO audit_events(
@@ -1044,15 +1263,101 @@ class Store:
                 raise
         return recovered
 
-    def set_mode(self, junction_id: str, mode: OperatingMode, now: str) -> dict[str, Any]:
+    def set_mode(
+        self,
+        junction_id: str,
+        mode: OperatingMode,
+        now: str,
+        *,
+        allow_recovery: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
-            cursor = self._connection.execute(
-                "UPDATE junctions SET mode = ?, updated_at = ? WHERE junction_id = ?",
-                (mode.value, now, junction_id),
-            )
-            if cursor.rowcount == 0:
-                raise StoreError(f"Junction '{junction_id}' was not found")
+            connection = self._connection
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM junctions WHERE junction_id = ?",
+                    (junction_id,),
+                ).fetchone()
+                if row is None:
+                    raise StoreError(f"Junction '{junction_id}' was not found")
+                if row["mode"] == OperatingMode.EMERGENCY.value and (
+                    mode != OperatingMode.EMERGENCY
+                ):
+                    raise StoreError("Cannot override EMERGENCY mode")
+                if row["pending_command_id"] or row["transition_due_at"]:
+                    raise StoreError("Cannot change mode while a signal transition is active")
+                if row["mode"] == OperatingMode.DEGRADED.value and (
+                    mode != OperatingMode.DEGRADED
+                ):
+                    if not allow_recovery:
+                        raise StoreError("Cannot leave DEGRADED mode without recovery")
+                    if (
+                        row["controller_status"] != "ONLINE"
+                        or not row["actual_signals_confirmed"]
+                        or any(
+                            color != SignalColor.RED.value
+                            for color in json.loads(row["actual_signals"]).values()
+                        )
+                    ):
+                        raise StoreError(
+                            "Fail-safe all-red state must be acknowledged before recovery"
+                        )
+                connection.execute(
+                    "UPDATE junctions SET mode = ?, updated_at = ? WHERE junction_id = ?",
+                    (mode.value, now, junction_id),
+                )
+                connection.execute("COMMIT")
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
         return self.get_junction(junction_id)
+
+    def clear_emergency_if_idle(
+        self, junction_id: str, now: str
+    ) -> tuple[dict[str, Any], bool]:
+        with self._lock:
+            connection = self._connection
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM junctions WHERE junction_id = ?",
+                    (junction_id,),
+                ).fetchone()
+                if row is None:
+                    raise StoreError(f"Junction '{junction_id}' was not found")
+                emergency_queue = connection.execute(
+                    """
+                    SELECT 1 FROM queues
+                    WHERE junction_id = ? AND vehicle_type = 'EMERGENCY' AND count > 0
+                    LIMIT 1
+                    """,
+                    (junction_id,),
+                ).fetchone()
+                cleared = (
+                    row["mode"] == OperatingMode.EMERGENCY.value
+                    and not emergency_queue
+                    and not row["pending_command_id"]
+                    and not row["transition_due_at"]
+                )
+                if cleared:
+                    connection.execute(
+                        """
+                        UPDATE junctions
+                        SET mode = 'AUTOMATIC', target_phase = NULL,
+                            queued_target = NULL, queued_mode = NULL,
+                            manual_expires_at = NULL, updated_at = ?
+                        WHERE junction_id = ?
+                        """,
+                        (now, junction_id),
+                    )
+                connection.execute("COMMIT")
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        return self.get_junction(junction_id), cleared
 
     def add_audit_action(
         self,

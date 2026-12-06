@@ -1,7 +1,9 @@
-from datetime import datetime, timezone
+import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from backend.app import store as store_module
 from backend.app.domain import (
     Direction,
     OperatingMode,
@@ -79,6 +81,128 @@ def test_clear_never_makes_queue_negative(tmp_path) -> None:
         cleared = ingest(store, "event-clear", 1, TelemetryType.VEHICLE_CLEARED)
 
         assert cleared["junction"]["queues"]["NORTH"]["FORKLIFT"] == 0
+    finally:
+        store.close()
+
+
+def test_create_junction_rejects_conflicting_signal_persist(tmp_path) -> None:
+    store = make_store(tmp_path)
+    conflicting = {
+        Direction.NORTH: SignalColor.GREEN,
+        Direction.SOUTH: SignalColor.RED,
+        Direction.EAST: SignalColor.GREEN,
+        Direction.WEST: SignalColor.RED,
+    }
+    try:
+        with pytest.raises(ValueError, match="cannot be green simultaneously"):
+            store.create_junction(
+                "unsafe-junction",
+                "Unsafe Junction",
+                conflicting,
+                "2026-12-06T10:00:00+00:00",
+            )
+        with pytest.raises(StoreError, match="was not found"):
+            store.get_junction("unsafe-junction")
+    finally:
+        store.close()
+
+
+def test_start_transition_rejects_conflicting_command_signal_persist(
+    tmp_path, monkeypatch
+) -> None:
+    store = make_store(tmp_path)
+    conflicting = {
+        Direction.NORTH: SignalColor.GREEN,
+        Direction.SOUTH: SignalColor.RED,
+        Direction.EAST: SignalColor.GREEN,
+        Direction.WEST: SignalColor.RED,
+    }
+    monkeypatch.setattr(store_module, "signals_for", lambda *_args: conflicting)
+    try:
+        with pytest.raises(ValueError, match="cannot be green simultaneously"):
+            store.start_transition(
+                "junction-a",
+                Phase.NORTH_SOUTH,
+                OperatingMode.AUTOMATIC,
+                "2026-12-06T10:00:00+00:00",
+                "2026-12-06T10:00:10+00:00",
+            )
+        assert store.get_junction("junction-a")["pending_command_id"] is None
+    finally:
+        store.close()
+
+
+def test_controller_ack_rejects_conflicting_desired_signal_persist(tmp_path) -> None:
+    store = make_store(tmp_path)
+    conflicting_json = json.dumps(
+        {"NORTH": "GREEN", "SOUTH": "RED", "EAST": "GREEN", "WEST": "RED"}
+    )
+    try:
+        store._connection.execute(
+            "UPDATE junctions SET desired_signals = ? WHERE junction_id = ?",
+            (conflicting_json, "junction-a"),
+        )
+        with pytest.raises(ValueError, match="cannot be green simultaneously"):
+            store.update_controller(
+                "junction-a",
+                status="ACK",
+                mode=None,
+                now="2026-12-06T10:00:00+00:00",
+            )
+        assert store.get_junction("junction-a")["actual_signals"]["NORTH"] == "RED"
+    finally:
+        store.close()
+
+
+def test_controller_status_update_rejects_conflicting_actual_signal_persist(
+    tmp_path,
+) -> None:
+    store = make_store(tmp_path)
+    conflicting_json = json.dumps(
+        {"NORTH": "GREEN", "SOUTH": "RED", "EAST": "GREEN", "WEST": "RED"}
+    )
+    try:
+        store._connection.execute(
+            "UPDATE junctions SET actual_signals = ? WHERE junction_id = ?",
+            (conflicting_json, "junction-a"),
+        )
+        with pytest.raises(ValueError, match="cannot be green simultaneously"):
+            store.update_controller(
+                "junction-a",
+                status="OFFLINE",
+                mode=None,
+                now="2026-12-06T10:00:00+00:00",
+            )
+    finally:
+        store.close()
+
+
+def test_acknowledgment_rejects_conflicting_command_signal_persist(tmp_path) -> None:
+    store = make_store(tmp_path)
+    conflicting_json = json.dumps(
+        {"NORTH": "GREEN", "SOUTH": "RED", "EAST": "GREEN", "WEST": "RED"}
+    )
+    try:
+        command = store.start_transition(
+            "junction-a",
+            Phase.NORTH_SOUTH,
+            OperatingMode.AUTOMATIC,
+            "2026-12-06T10:00:00+00:00",
+            "2026-12-06T10:00:10+00:00",
+        )
+        store._connection.execute(
+            "UPDATE controller_commands SET signals = ? WHERE command_id = ?",
+            (conflicting_json, command["pending_command_id"]),
+        )
+        with pytest.raises(ValueError, match="cannot be green simultaneously"):
+            store.acknowledge_controller(
+                "junction-a",
+                "ACK",
+                "2026-12-06T10:00:00+00:00",
+                "2026-12-06T10:00:10+00:00",
+                expected_command_id=command["pending_command_id"],
+            )
+        assert store.get_junction("junction-a")["actual_signals"]["NORTH"] == "RED"
     finally:
         store.close()
 
@@ -243,14 +367,26 @@ def test_phase_switch_acknowledges_yellow_then_all_red_before_green(tmp_path) ->
             expected_command_id=switch["pending_command_id"],
         )
         assert yellow_ack["transition_due_at"] == "2026-12-06T10:00:08+00:00"
-        with pytest.raises(StoreError, match="clearance interval"):
-            store.start_transition(
-                "junction-a",
-                Phase.EAST_WEST,
-                OperatingMode.MANUAL,
-                "2026-12-06T10:00:04+00:00",
-                "2026-12-06T10:00:14+00:00",
-            )
+        manual = store.start_transition(
+            "junction-a",
+            Phase.NORTH_SOUTH,
+            OperatingMode.MANUAL,
+            "2026-12-06T10:00:04+00:00",
+            "2026-12-06T10:00:14+00:00",
+        )
+        assert manual["pending_command_id"] is None
+        assert manual["transition_due_at"] == "2026-12-06T10:00:08+00:00"
+        assert manual["queued_target"] == Phase.NORTH_SOUTH
+
+        automatic = store.start_transition(
+            "junction-a",
+            Phase.NORTH_SOUTH,
+            OperatingMode.AUTOMATIC,
+            "2026-12-06T10:00:04+00:00",
+            "2026-12-06T10:00:14+00:00",
+            allow_automatic_override=True,
+        )
+        assert automatic["queued_mode"] == OperatingMode.MANUAL
 
         emergency = store.start_transition(
             "junction-a",
@@ -264,6 +400,8 @@ def test_phase_switch_acknowledges_yellow_then_all_red_before_green(tmp_path) ->
         assert emergency["transition_stage"] == "YELLOW"
         assert emergency["transition_due_at"] == "2026-12-06T10:00:08+00:00"
         assert emergency["pending_command_id"] is None
+        assert emergency["queued_target"] == Phase.EAST_WEST
+        assert emergency["queued_mode"] == OperatingMode.EMERGENCY
 
         assert store.advance_due_transitions(
             "2026-12-06T10:00:07+00:00", "2026-12-06T10:00:17+00:00"
@@ -281,14 +419,27 @@ def test_phase_switch_acknowledges_yellow_then_all_red_before_green(tmp_path) ->
             expected_command_id=all_red["pending_command_id"],
         )
         assert all_red_ack["transition_due_at"] == "2026-12-06T10:00:10+00:00"
+        emergency_during_all_red = store.start_transition(
+            "junction-a",
+            Phase.NORTH_SOUTH,
+            OperatingMode.EMERGENCY,
+            "2026-12-06T10:00:09+00:00",
+            "2026-12-06T10:00:19+00:00",
+            supersede_pending=True,
+        )
+        assert emergency_during_all_red["transition_due_at"] == (
+            "2026-12-06T10:00:10+00:00"
+        )
+        assert emergency_during_all_red["pending_command_id"] is None
+        assert emergency_during_all_red["queued_target"] == Phase.NORTH_SOUTH
 
         green_command = store.advance_due_transitions(
             "2026-12-06T10:00:10+00:00", "2026-12-06T10:00:20+00:00"
         )
         assert green_command == [{"junction_id": "junction-a", "stage": "GREEN"}]
         target = store.get_junction("junction-a")
-        assert target["desired_signals"]["EAST"] == "GREEN"
-        assert target["desired_signals"]["NORTH"] == "RED"
+        assert target["desired_signals"]["NORTH"] == "GREEN"
+        assert target["desired_signals"]["EAST"] == "RED"
     finally:
         store.close()
 
@@ -309,6 +460,28 @@ def test_manual_transition_cannot_override_emergency_mode(tmp_path) -> None:
             )
 
         assert store.get_junction("junction-a")["mode"] == OperatingMode.EMERGENCY
+    finally:
+        store.close()
+
+
+def test_automatic_scheduler_cannot_override_manual_mode(tmp_path) -> None:
+    store = make_store(tmp_path)
+    now = "2026-12-06T10:00:00+00:00"
+    try:
+        store.set_mode("junction-a", OperatingMode.MANUAL, now)
+
+        with pytest.raises(StoreError, match="Automatic scheduling"):
+            store.start_transition(
+                "junction-a",
+                Phase.EAST_WEST,
+                OperatingMode.AUTOMATIC,
+                now,
+                "2026-12-06T10:00:10+00:00",
+            )
+
+        junction = store.get_junction("junction-a")
+        assert junction["mode"] == OperatingMode.MANUAL
+        assert junction["pending_command_id"] is None
     finally:
         store.close()
 
@@ -338,6 +511,76 @@ def test_controller_timeout_enters_degraded_and_requests_all_red(tmp_path) -> No
         store.close()
 
 
+@pytest.mark.parametrize("failure_response", ["NACK", "OFFLINE", "TIMEOUT"])
+def test_fail_safe_retries_stop_after_three_and_log_once(
+    tmp_path, failure_response
+) -> None:
+    store = make_store(tmp_path)
+    start = datetime.fromisoformat("2026-12-06T10:00:00+00:00")
+    try:
+        store.start_transition(
+            "junction-a",
+            Phase.NORTH_SOUTH,
+            OperatingMode.AUTOMATIC,
+            start.isoformat(),
+            (start + timedelta(seconds=10)).isoformat(),
+        )
+
+        def fail_pending_command(seconds):
+            now = start + timedelta(seconds=seconds)
+            deadline = now + timedelta(seconds=10)
+            junction = store.get_junction("junction-a")
+            if failure_response == "TIMEOUT":
+                return store.fail_expired_commands(now.isoformat(), deadline.isoformat())
+            return store.acknowledge_controller(
+                "junction-a",
+                failure_response,
+                now.isoformat(),
+                deadline.isoformat(),
+                expected_command_id=junction["pending_command_id"],
+            )
+
+        fail_pending_command(11)
+        assert store.get_junction("junction-a")["fail_safe_retry_count"] == 0
+
+        for retry in range(1, 4):
+            fail_pending_command(11 + retry * 11)
+            junction = store.get_junction("junction-a")
+            assert junction["fail_safe_retry_count"] == retry
+            assert junction["pending_command_id"] is not None
+            assert junction["mode"] == OperatingMode.DEGRADED
+
+        fail_pending_command(55)
+        exhausted = store.get_junction("junction-a")
+        assert exhausted["mode"] == OperatingMode.DEGRADED
+        assert exhausted["pending_command_id"] is None
+        assert exhausted["fail_safe_retry_count"] == 3
+        events = store.history(
+            "junction-a",
+            event_type="FAIL_SAFE_RETRIES_EXHAUSTED",
+            direction=None,
+            mode=None,
+            limit=10,
+        )
+        assert len(events) == 1
+
+        store.fail_expired_commands(
+            (start + timedelta(seconds=100)).isoformat(),
+            (start + timedelta(seconds=110)).isoformat(),
+        )
+        assert len(
+            store.history(
+                "junction-a",
+                event_type="FAIL_SAFE_RETRIES_EXHAUSTED",
+                direction=None,
+                mode=None,
+                limit=10,
+            )
+        ) == 1
+    finally:
+        store.close()
+
+
 def test_recovery_marks_interrupted_transition_degraded(tmp_path) -> None:
     store = make_store(tmp_path)
     store.start_transition(
@@ -362,6 +605,15 @@ def test_recovery_marks_interrupted_transition_degraded(tmp_path) -> None:
         assert junction["mode"] == OperatingMode.DEGRADED
         assert junction["desired_signals"]["EAST"] == "RED"
         assert junction["pending_command_id"] is not None
+        assert junction["actual_signals_confirmed"] is False
+        acknowledged = reopened.acknowledge_controller(
+            "junction-a",
+            "ACK",
+            "2026-12-06T10:00:02+00:00",
+            "2026-12-06T10:00:12+00:00",
+            expected_command_id=junction["pending_command_id"],
+        )
+        assert acknowledged["actual_signals_confirmed"] is True
         history = reopened.history(
             "junction-a",
             event_type="TRANSITION_RECOVERY_REQUIRED",

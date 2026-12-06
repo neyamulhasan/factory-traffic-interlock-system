@@ -66,10 +66,6 @@ def _green_phase(junction: dict) -> Phase | None:
 
 def _schedule_if_needed(junction_id: str) -> dict | None:
     junction = _get_junction(junction_id)
-    if junction["mode"] != OperatingMode.AUTOMATIC.value:
-        return None
-    if junction["pending_command_id"] or junction["transition_due_at"]:
-        return None
     if not any(_phase_queues(junction).values()):
         return None
 
@@ -92,6 +88,7 @@ def _schedule_if_needed(junction_id: str) -> dict | None:
             OperatingMode.AUTOMATIC,
             now.isoformat(),
             (now + timedelta(seconds=10)).isoformat(),
+            automatic_scheduler=True,
         )
     except StoreError:
         logger.exception("Could not schedule junction %s", junction_id)
@@ -181,7 +178,7 @@ class JunctionCreate(StrictModel):
 
 class TelemetryEvent(StrictModel):
     event_id: str = Field(min_length=1, max_length=120)
-    junction_id: str = Field(default="junction-a", min_length=1, max_length=80)
+    junction_id: str = Field(min_length=1, max_length=80)
     vehicle_id: str = Field(min_length=1, max_length=120)
     vehicle_type: VehicleType
     event_type: TelemetryType
@@ -204,9 +201,9 @@ class OperatorCommand(StrictModel):
 
 class ControllerResponse(StrictModel):
     junction_id: str = Field(min_length=1, max_length=80)
+    command_id: str = Field(min_length=1, max_length=80)
     response: Literal["ACK", "NACK", "OFFLINE", "DELAYED_ACK"]
     delay_ms: int | None = Field(default=None, ge=1, le=30_000)
-    command_id: str | None = Field(default=None, min_length=1, max_length=80)
 
 
 def _get_junction(junction_id: str) -> dict:
@@ -319,16 +316,12 @@ def ingest_telemetry(payload: TelemetryEvent) -> dict:
                 updated = _get_junction(payload.junction_id)
             else:
                 logger.exception("Could not preempt junction for emergency telemetry")
-    elif junction["mode"] == OperatingMode.EMERGENCY.value:
-        if not any(_phase_queues(result["junction"]).values()) or not any(
-            result["junction"]["queues"][direction][VehicleType.EMERGENCY.value] > 0
-            for direction in Direction
-        ):
-            updated = store.set_mode(
-                payload.junction_id,
-                OperatingMode.AUTOMATIC,
-                utc_now().isoformat(),
-            )
+    else:
+        updated, emergency_cleared = store.clear_emergency_if_idle(
+            payload.junction_id,
+            utc_now().isoformat(),
+        )
+        if emergency_cleared:
             store.add_audit_action(
                 event_id=f"emergency-cleared-{uuid.uuid4().hex}",
                 junction_id=payload.junction_id,
@@ -351,14 +344,6 @@ async def submit_command(junction_id: str, payload: OperatorCommand) -> dict:
                 status_code=422,
                 detail="direction is required for MANUAL_GREEN_REQUEST",
             )
-        if junction["mode"] in {
-            OperatingMode.EMERGENCY.value,
-            OperatingMode.DEGRADED.value,
-        }:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Manual request is not allowed in {junction['mode']} mode",
-            )
         mode = OperatingMode.MANUAL
         target = phase_for_direction(payload.direction)
         expires_at = _iso_after(300)
@@ -368,31 +353,7 @@ async def submit_command(junction_id: str, payload: OperatorCommand) -> dict:
                 status_code=422,
                 detail="direction is not accepted for RETURN_TO_AUTOMATIC",
             )
-        if junction["mode"] == OperatingMode.EMERGENCY.value:
-            raise HTTPException(
-                status_code=409,
-                detail="Emergency mode has priority over operator mode changes",
-            )
-        if junction["pending_command_id"] or junction["transition_due_at"]:
-            raise HTTPException(
-                status_code=409,
-                detail="Wait for the current signal transition before returning to automatic",
-            )
         mode = OperatingMode.AUTOMATIC
-        recovering = junction["mode"] == OperatingMode.DEGRADED.value
-        all_red = all(
-            color == SignalColor.RED.value
-            for color in junction["actual_signals"].values()
-        )
-        if recovering and (
-            junction["pending_command_id"]
-            or junction["controller_status"] != "ONLINE"
-            or not all_red
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="Acknowledge the all-red fail-safe command before recovery",
-            )
         queues = {
             Direction(direction): {
                 VehicleType(vehicle_type): count
@@ -405,11 +366,6 @@ async def submit_command(junction_id: str, payload: OperatorCommand) -> dict:
         expires_at = None
 
     try:
-        if (
-            junction["mode"] == OperatingMode.DEGRADED.value
-            and payload.command_type != "RETURN_TO_AUTOMATIC"
-        ):
-            raise StoreError("Cannot change mode while junction is DEGRADED")
         now = utc_now()
         if target is not None:
             updated = store.start_transition(
@@ -419,10 +375,18 @@ async def submit_command(junction_id: str, payload: OperatorCommand) -> dict:
                 now.isoformat(),
                 (now + timedelta(seconds=10)).isoformat(),
                 manual_expires_at=expires_at,
-                allow_recovery=junction["mode"] == OperatingMode.DEGRADED.value,
+                allow_recovery=payload.command_type == "RETURN_TO_AUTOMATIC",
+                allow_automatic_override=(
+                    payload.command_type == "RETURN_TO_AUTOMATIC"
+                ),
             )
         else:
-            updated = store.set_mode(junction_id, mode, now.isoformat())
+            updated = store.set_mode(
+                junction_id,
+                mode,
+                now.isoformat(),
+                allow_recovery=payload.command_type == "RETURN_TO_AUTOMATIC",
+            )
         store.add_audit_action(
             event_id=f"command-{uuid.uuid4().hex}",
             junction_id=junction_id,
@@ -431,7 +395,7 @@ async def submit_command(junction_id: str, payload: OperatorCommand) -> dict:
             occurred_at=utc_now().isoformat(),
             details={
                 "direction": payload.direction.value if payload.direction else None,
-                "recovery": junction["mode"] == OperatingMode.DEGRADED.value,
+                "recovery": payload.command_type == "RETURN_TO_AUTOMATIC",
             },
         )
     except StoreError as exc:
@@ -462,26 +426,20 @@ async def _delayed_ack(junction_id: str, command_id: str, delay_ms: int) -> None
 
 @app.post("/api/controller/ack")
 async def controller_response(payload: ControllerResponse) -> dict:
-    junction = _get_junction(payload.junction_id)
-    command_id = payload.command_id or junction["pending_command_id"]
-    if not command_id or command_id != junction["pending_command_id"]:
-        raise HTTPException(
-            status_code=409,
-            detail="Controller command ID does not match the pending command",
-        )
     if payload.response == "DELAYED_ACK":
         if payload.delay_ms is None:
             raise HTTPException(
                 status_code=422,
                 detail="delay_ms is required for DELAYED_ACK",
             )
+        junction = _get_junction(payload.junction_id)
         asyncio.create_task(
-            _delayed_ack(payload.junction_id, command_id, payload.delay_ms)
+            _delayed_ack(payload.junction_id, payload.command_id, payload.delay_ms)
         )
         return {
             "junction": junction,
             "response": payload.response,
-            "command_id": command_id,
+            "command_id": payload.command_id,
             "delay_ms": payload.delay_ms,
             "note": "The desired state will be acknowledged after the requested delay.",
         }
@@ -493,14 +451,15 @@ async def controller_response(payload: ControllerResponse) -> dict:
             payload.response,
             now.isoformat(),
             (now + timedelta(seconds=10)).isoformat(),
-            expected_command_id=command_id,
+            expected_command_id=payload.command_id,
         )
     except StoreError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        status = 404 if "was not found" in str(exc) else 409
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
     return {
         "junction": updated,
         "response": payload.response,
-        "command_id": command_id,
+        "command_id": payload.command_id,
     }
 
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import './App.css'
+import { resolveInitialJunctionId } from './junctionSelection.js'
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
 const DIRECTIONS = ['NORTH', 'EAST', 'SOUTH', 'WEST']
@@ -33,20 +34,22 @@ function signalClass(color) {
   return `signal signal-${(color || 'RED').toLowerCase()}`
 }
 
-function SignalRow({ label, desired, actual }) {
+function SignalRow({ label, desired, actual, actualConfirmed }) {
   return (
     <div className="signal-row">
       <span>{label}</span>
       <span className={signalClass(desired)} title={`Desired ${desired || 'RED'}`} />
       <span className={signalClass(actual)} title={`Actual ${actual || 'RED'}`} />
-      <small>{actual === desired ? 'Synced' : 'Awaiting ACK'}</small>
+      <small>
+        {!actualConfirmed ? 'Unconfirmed' : actual === desired ? 'Synced' : 'Awaiting ACK'}
+      </small>
     </div>
   )
 }
 
 function App() {
   const [junctions, setJunctions] = useState([])
-  const [junctionId, setJunctionId] = useState('junction-a')
+  const [junctionId, setJunctionId] = useState('')
   const [junction, setJunction] = useState(null)
   const [history, setHistory] = useState([])
   const [historyType, setHistoryType] = useState('')
@@ -70,13 +73,23 @@ function App() {
       if (historyType) filters.set('event_type', historyType)
       if (historyDirection) filters.set('direction', historyDirection)
       if (historyMode) filters.set('mode', historyMode)
-      const [junctionList, selected, events] = await Promise.all([
-        request('/api/junctions'),
-        request(`/api/junctions/${encodeURIComponent(junctionId)}`),
-        request(`/api/junctions/${encodeURIComponent(junctionId)}/history?${filters}`),
+      const junctionList = await request('/api/junctions')
+      const selectedId = resolveInitialJunctionId(junctionId, junctionList)
+      if (!selectedId) {
+        if (requestId !== refreshRequest.current) return
+        setJunctions(junctionList)
+        setJunction(null)
+        setHistory([])
+        setError('')
+        return
+      }
+      const [selected, events] = await Promise.all([
+        request(`/api/junctions/${encodeURIComponent(selectedId)}`),
+        request(`/api/junctions/${encodeURIComponent(selectedId)}/history?${filters}`),
       ])
       if (requestId !== refreshRequest.current) return
       setJunctions(junctionList)
+      setJunctionId(selectedId)
       setJunction(selected)
       setHistory(events)
       setError('')
@@ -269,6 +282,7 @@ function App() {
                   label={approach}
                   desired={junction?.desired_signals?.[approach]}
                   actual={junction?.actual_signals?.[approach]}
+                  actualConfirmed={junction?.actual_signals_confirmed === true}
                 />
               </div>
             ))}
